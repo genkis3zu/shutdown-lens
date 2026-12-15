@@ -13,7 +13,8 @@ Windows のシャットダウンが止まる原因を、止まる前に名前で
 ## 環境
 
 - Windows 11 Pro、MSVC Build Tools 2019 あり
-- Rust 未インストール。`rustup`（stable-x86_64-pc-windows-msvc）を入れてから始める
+- Rust stable（1.100.1、x86_64-pc-windows-msvc）、clippy・rustfmt・cargo-deny 導入済み（2026-12-15）。Git Bash から使うときは `export PATH="$HOME/.cargo/bin:$PATH"`
+- `~/.cargo/config.toml` の `build.build-dir` で、ビルド途中の生成物（`build_script_build.exe` など）を `D:\Dev\.cargo-build` に置いている。Norton の誤検知対策（SPEC 8.1）。完成品は `target\` に出る
 - 作業フォルダー：`D:\Dev\shutdown-lens`
 
 ## コマンド

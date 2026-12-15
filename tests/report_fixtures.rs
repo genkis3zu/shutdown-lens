@@ -64,6 +64,8 @@ fn slow_2026_12_08() {
     let r = load("2026-12-08-slow.xml");
     let start = r.start.as_ref().expect("1074");
     assert_eq!(jst(start.time), "2026-12-08 23:23:31");
+    // 日本語版 Windows の電源オフは「電源を切る」と記録される
+    assert_eq!(start.kind, ShutdownKind::PowerOff);
     assert_eq!(r.outcome, Outcome::Slow { duration_secs: 206 });
     assert!(r.needs_attention());
 

@@ -66,6 +66,15 @@ Windows のシャットダウン・再起動が「止まる／終わらない」
 | 止まった | 1074 の後に 6006 がなく、今回の起動で 41 / 6008 | 「前回のシャットダウンは完了しませんでした」＋原因候補 |
 | 操作なしで落ちた | 1074 がなく 41 / 6008 | 「フリーズまたは電源断」（シャットダウンの問題ではない旨を明記） |
 
+**判定の細部**（v0.1 で実装）
+
+- 「前回の起動中」は、ひとつ前の 6005 から今回の起動処理の始まりまで。Kernel-Power 41 は起動処理の早い時刻で記録されるため、今回の 6005 より前に並ぶ（2026-12-15 の実例で 13 秒前）
+- 1074 が 120 秒以内に続けて記録されたら、ひとつの操作とみなし、最初の 1074 を開始時刻にする
+- 止まったときの終わりの時刻は、41 の `PowerButtonTimestamp`（電源ボタンを押した時刻、FILETIME）。0 なら今回の起動の時刻を使う
+- 1074 の `param5`（操作の種類）は OS の言語で書かれる。日本語版は「再起動」「電源を切る」。判別できなければその文言をそのまま出す
+- 高速スタートアップ：作者の PC（`HiberbootEnabled = 1`）で「電源を切る」でも 6006 → 6005 が記録されることを確認（2026-11〜12 のログ）。ほかの PC では未確認
+- v0.1 には状態ファイルがないため、下の「止まった段階の推定」は v0.2 以降
+
 **止まった段階の推定**（自分の状態ファイルの記録を使う）
 
 - `QUERYENDSESSION` を受けていない → シャットダウン開始直後、またはアプリ通知の前
@@ -142,7 +151,11 @@ Windows のシャットダウン・再起動が「止まる／終わらない」
 
 - Rust stable（edition 2024）、ターゲット `x86_64-pc-windows-msvc`
 - Win32 API は `windows` クレート（Microsoft 公式）。GUI フレームワークは使わず、トレイとウィンドウは Win32 直書き
-- その他の依存は最小限：`serde` `serde_json` `toml` `tracing` `tracing-appender` `anyhow` `thiserror`
+- その他の依存は最小限：`roxmltree`（イベントの XML を読む）`tracing` `tracing-subscriber` `anyhow` `thiserror`。v0.3 で `serde` `serde_json` `toml`（履歴・設定）
+  - ログの 1MB × 3 世代の切り替えは自前で書く（`tracing-appender` は大きさでの切り替えがないため使わない）
+  - 日時の計算も自前（`time.rs`）。表示用の現地時刻への変換だけ OS を呼ぶ
+- ビルド時だけの依存：`embed-resource`（exe にバージョン情報とマニフェストを埋め込む。8.1）
+- exe はウィンドウズ サブシステム（ログオン時にコンソール窓を出さない）。CLI として使うときは親のコンソールにつなぐ（`AttachConsole`）。PowerShell はこの種の exe の終了を待たないので、出力がプロンプトの後に出ることがある
 - 自動起動：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`（初回起動時にユーザーに確認）
 - 設定：`%APPDATA%\ShutdownLens\config.toml`
 
@@ -164,16 +177,23 @@ grace_seconds = 5
 
 ```
 src/
-  main.rs          エントリポイント、引数解析、単一インスタンス
-  guard.rs         WM_QUERYENDSESSION / WM_ENDSESSION の処理
-  detect.rs        候補プロセスの判定（純粋関数＋ OS 呼び出しは sys 経由）
+  main.rs          エントリポイント、単一インスタンス
+  lib.rs           モジュールの宣言（unsafe はクレート全体で禁止し sys だけ許可）
+  cli.rs           引数解析（純粋関数）
+  guard.rs         WM_QUERYENDSESSION / WM_ENDSESSION の処理（v0.2）
+  detect.rs        候補プロセスの判定（純粋関数＋ OS 呼び出しは sys 経由）（v0.2）
+  event.rs         イベント 1 件と、その XML の読み取り（純粋関数）
   report.rs        イベント列 → レポートの判定（純粋関数）
+  render.rs        レポート → 通知文・テキスト・HTML（純粋関数）
   eventlog.rs      EvtQuery で System/Application ログを読む
-  history.rs       history.jsonl / state.json
-  tray.rs          トレイアイコン、メニュー、バルーン
-  config.rs        設定の読み書き
+  time.rs          UTC の時刻と暦の計算（純粋関数）
+  history.rs       history.jsonl / state.json（v0.3）
+  tray.rs          トレイアイコン、メニュー（v0.2）
+  config.rs        設定の読み書き（v0.3）
   i18n.rs          文言
-  sys/             unsafe な Win32 呼び出しはすべてここに閉じ込める
+  paths.rs         データの置き場所
+  logging.rs       ログ（1MB × 3 世代）
+  sys/             unsafe な Win32 呼び出しはすべてここに閉じ込める（バルーン通知は sys/notify.rs）
 ```
 
 ## 7. テスト方針
@@ -184,7 +204,7 @@ src/
   - ウィンドウなしで終了しないダミーの Python／Node を起動 → シャットダウン → 標準画面に名前が出る → キャンセルで戻れる
   - `ENDSESSION_CRITICAL` 相当、Windows Update 再起動では止めないこと
   - 判定処理にわざと遅延・panic を入れ、素通しすること（フェイルオープンの確認）
-- **ウイルス対策ソフト**：Microsoft Defender と Norton で誤検知されないか、リリースごとに確認
+- **ウイルス対策ソフト**：Microsoft Defender と Norton で誤検知されないか、リリースごとに確認（8.1）
 - CI：`cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test`、`cargo deny check`、`cargo audit`
 
 ## 8. 配布と信頼
@@ -197,6 +217,29 @@ src/
   3. 一般の OV コード署名証明書
 - 配布形態：ポータブル zip（exe 1 個）→ winget 登録（`microsoft/winget-pkgs`）
 - README に「何をするか／しないか」「通信しない」「消し方」「既知の限界」を明記
+
+### 8.1 ウイルス対策ソフトの誤検知対策
+
+署名がなく、使っている人が少ない新しい exe は、それだけで疑われやすい（Norton の `WS.Reputation.1` など、評判による判定）。
+それに加えて、この exe は「Run キーで自動起動」「非表示のウィンドウ」「他のプロセスを終了する」を行うので、動きによる判定にも引っかかりうる。
+
+exe の作り方で行うこと
+
+- バージョン情報（製品名・説明・発行元・元のファイル名）とマニフェスト（`asInvoker`）を必ず埋め込む（v0.1 で実施）。アイコンも入れる（v0.2）
+- UPX などの圧縮・難読化をしない。API を `GetProcAddress` で隠して呼ばない
+- 怪しく見える動きは、ユーザーの操作があったときだけ行う：Run キーの登録は確認してから、プロセスの終了は「閉じてから続行」を押したときだけ。トレイアイコンは常に表示する（4.6）
+- コマンドラインの取得は `NtQueryInformationProcess(ProcessCommandLineInformation)` を使い、他のプロセスのメモリを読まない（4.4）
+
+リリースのたびに行うこと
+
+- 署名（8 章）。署名があると評判がファイルごとではなく署名者に積み上がる
+- Norton と Microsoft に誤検知として提出する（Norton：submit.norton.com、Microsoft：Security Intelligence のファイル提出）。提出は作者が行う
+- Norton の検出名を記録する。`WS.Reputation.1` は評判（署名・提出で改善）、`Heur.AdvML.*` は機械学習（バージョン情報・署名・提出）、`SONAR.*` は動き（設計の見直し）
+
+開発中の対策（作者の PC）
+
+- ビルド途中の exe（`build_script_build.exe`、テスト用 exe）はビルドのたびに新しく作られ、評判による判定に毎回引っかかる
+- `~/.cargo/config.toml` の `build.build-dir` でこれらを 1 か所（`D:\Dev\.cargo-build`）にまとめ、ウイルス対策ソフトの除外はそのフォルダーだけにする。完成品の `target\release\shutdown-lens.exe` は除外しないので、誤検知されるかを手元で確かめられる
 
 ## 9. 既知の限界（README にも書く）
 

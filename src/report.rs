@@ -385,6 +385,7 @@ fn classify_kind(param5: &str) -> ShutdownKind {
         ShutdownKind::Restart
     } else if lower.contains("power off")
         || lower.contains("shutdown")
+        || s.contains("電源を切る")
         || s.contains("電源オフ")
         || s.contains("シャットダウン")
     {
@@ -704,6 +705,7 @@ mod tests {
     fn classify_kind_variants() {
         assert_eq!(classify_kind("再起動"), ShutdownKind::Restart);
         assert_eq!(classify_kind("restart"), ShutdownKind::Restart);
+        assert_eq!(classify_kind("電源を切る"), ShutdownKind::PowerOff);
         assert_eq!(classify_kind("電源オフ"), ShutdownKind::PowerOff);
         assert_eq!(classify_kind("power off"), ShutdownKind::PowerOff);
         assert_eq!(
