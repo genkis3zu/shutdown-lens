@@ -8,25 +8,47 @@ pub enum Lang {
     En,
 }
 
-/// `doctor` の項目名。
-pub struct DoctorLabels {
-    pub version: &'static str,
-    pub os: &'static str,
-    pub lang: &'static str,
-    pub data: &'static str,
+/// 「状態と設定」と `doctor` の項目名。
+pub struct StatusLabels {
+    pub title: &'static str,
+    pub section_app: &'static str,
+    pub section_settings: &'static str,
+    pub section_guard: &'static str,
+    pub section_env: &'static str,
+    pub this_exe: &'static str,
+    pub exe: &'static str,
+    pub pid: &'static str,
+    pub started: &'static str,
+    pub resident: &'static str,
+    pub resident_exe: &'static str,
+    pub resident_this: &'static str,
+    pub resident_none: &'static str,
+    pub resident_old: &'static str,
+    pub resident_no_answer: &'static str,
     pub config: &'static str,
     pub config_ok: &'static str,
     pub config_missing: &'static str,
+    pub config_error_note: &'static str,
+    pub default_value: &'static str,
+    pub changed_value: &'static str,
+    pub none: &'static str,
+    pub pause: &'static str,
+    pub autostart: &'static str,
+    pub autostart_this: &'static str,
+    pub autostart_other: &'static str,
+    pub learned: &'static str,
+    pub proposals: &'static str,
+    pub watched: &'static str,
+    pub os: &'static str,
+    pub lang: &'static str,
+    pub data: &'static str,
     pub eventlog: &'static str,
     pub eventlog_ok: &'static str,
-    pub autostart: &'static str,
+    pub fast_startup: &'static str,
     pub on: &'static str,
     pub off: &'static str,
-    pub fast_startup: &'static str,
     pub unknown: &'static str,
-    pub pause: &'static str,
-    pub learned: &'static str,
-    pub mode: &'static str,
+    pub page_note: &'static str,
 }
 
 /// 決まった文言。
@@ -438,11 +460,15 @@ Data folder: %LOCALAPPDATA%\\ShutdownLens (no network access)
 
     pub fn check_heading(self, blocking: bool) -> &'static str {
         match (self, blocking) {
-            (Lang::Ja, true) => "止める（過去 30 日にシャットダウンを遅らせた記録あり）",
+            (Lang::Ja, true) => {
+                "止める（遅らせた記録・設定の include・学習リスト。理由は各行の [ ] の中）"
+            }
             (Lang::Ja, false) => {
                 "見張り（ウィンドウのないインタープリター。記録がないので止めない）"
             }
-            (Lang::En, true) => "Hold (delayed shutdown in the last 30 days)",
+            (Lang::En, true) => {
+                "Hold (a record of delaying shutdown, the include setting or the learned list; the reason is in [ ])"
+            }
             (Lang::En, false) => "Watch (windowless interpreters with no record; not held)",
         }
     }
@@ -529,12 +555,23 @@ Data folder: %LOCALAPPDATA%\\ShutdownLens (no network access)
 
     // ---- トレイ ----
 
-    pub fn tray_tip(self, attention: Option<&str>) -> String {
-        match (self, attention) {
-            (Lang::Ja, None) => "ShutdownLens — 監視中".into(),
-            (Lang::En, None) => "ShutdownLens — watching".into(),
-            (_, Some(h)) => format!("ShutdownLens — {h}"),
-        }
+    pub fn tray_tip(
+        self,
+        version: &str,
+        mode: crate::config::Mode,
+        attention: Option<&str>,
+    ) -> String {
+        use crate::config::Mode;
+        let state = match (self, mode, attention) {
+            (_, _, Some(h)) => h.to_string(),
+            (Lang::Ja, Mode::Ask, None) => "監視中".into(),
+            (Lang::En, Mode::Ask, None) => "watching".into(),
+            (Lang::Ja, Mode::Notify, None) => "記録だけ（mode = notify）".into(),
+            (Lang::En, Mode::Notify, None) => "record only (mode = notify)".into(),
+            (Lang::Ja, Mode::Off, None) => "止めない（mode = off）".into(),
+            (Lang::En, Mode::Off, None) => "off (mode = off)".into(),
+        };
+        format!("ShutdownLens {version} — {state}")
     }
 
     pub fn menu_status(self, version: &str, watched: usize) -> String {
@@ -679,6 +716,51 @@ Data folder: %LOCALAPPDATA%\\ShutdownLens (no network access)
         }
     }
 
+    pub fn menu_status_page(self) -> &'static str {
+        match self {
+            Lang::Ja => "状態と設定",
+            Lang::En => "Status and settings",
+        }
+    }
+
+    /// 別の ShutdownLens を起動しようとしたが、こちらが動き続けるときの通知（SPEC 4.8）。
+    /// `theirs` は起動しようとした方の版（分からなければ `None`）。
+    pub fn already_running(self, ours: &str, theirs: Option<&str>, exe: &str) -> (String, String) {
+        let title = match self {
+            Lang::Ja => format!("ShutdownLens {ours} はすでに動いています"),
+            Lang::En => format!("ShutdownLens {ours} is already running"),
+        };
+        let older = theirs.filter(|t| *t != ours);
+        let body = match (self, older) {
+            (Lang::Ja, Some(t)) => format!(
+                "起動しようとした {t} より新しいので、こちらを使い続けます。トレイのアイコンから使えます。\n{exe}"
+            ),
+            (Lang::Ja, None) => format!("トレイのアイコンから使えます。\n{exe}"),
+            (Lang::En, Some(t)) => format!(
+                "It is newer than the {t} you started, so it keeps running. Use it from the tray icon.\n{exe}"
+            ),
+            (Lang::En, None) => format!("Use it from the tray icon.\n{exe}"),
+        };
+        (title, body)
+    }
+
+    /// 古い常駐と入れ替わったときの通知。`old` は古い方の版（0.3 以前なら `None`）。
+    pub fn replaced(self, old: Option<&str>, new: &str) -> (String, String) {
+        let title = match self {
+            Lang::Ja => format!("ShutdownLens {new} に入れ替えました"),
+            Lang::En => format!("Switched to ShutdownLens {new}"),
+        };
+        let body = match (self, old) {
+            (Lang::Ja, Some(o)) => format!("動いていた {o} を終了しました。"),
+            (Lang::Ja, None) => "動いていた古い版（0.3 以前）を終了しました。".to_string(),
+            (Lang::En, Some(o)) => format!("The running {o} was closed."),
+            (Lang::En, None) => {
+                "The running older version (0.3 or earlier) was closed.".to_string()
+            }
+        };
+        (title, body)
+    }
+
     pub fn menu_pause_once(self) -> &'static str {
         match self {
             Lang::Ja => "一時停止：次の 1 回だけ",
@@ -719,13 +801,6 @@ Data folder: %LOCALAPPDATA%\\ShutdownLens (no network access)
                 format!("ShutdownLens {version} — record only (mode = notify)")
             }
             (Lang::En, Mode::Off) => format!("ShutdownLens {version} — off (mode = off)"),
-        }
-    }
-
-    pub fn tray_tip_paused(self) -> &'static str {
-        match self {
-            Lang::Ja => "ShutdownLens — 一時停止中",
-            Lang::En => "ShutdownLens — paused",
         }
     }
 
@@ -898,46 +973,130 @@ Data folder: %LOCALAPPDATA%\\ShutdownLens (no network access)
         }
     }
 
-    pub fn doctor_labels(self) -> DoctorLabels {
+    pub fn status_labels(self) -> StatusLabels {
         match self {
-            Lang::Ja => DoctorLabels {
-                version: "版",
-                os: "Windows",
-                lang: "表示言語",
-                data: "データの場所",
+            Lang::Ja => StatusLabels {
+                title: "状態と設定",
+                section_app: "ShutdownLens",
+                section_settings: "設定",
+                section_guard: "見張りの状態",
+                section_env: "Windows とデータ",
+                this_exe: "この exe",
+                exe: "exe の場所",
+                pid: "PID",
+                started: "常駐を始めた時刻",
+                resident: "常駐",
+                resident_exe: "常駐している exe",
+                resident_this: "この exe が常駐している",
+                resident_none: "動いていない",
+                resident_old: "動いている（0.3 以前。版を答えない）",
+                resident_no_answer: "動いているが、問い合わせに答えない",
                 config: "設定ファイル",
                 config_ok: "読めた",
                 config_missing: "なし（既定値で動作）",
+                config_error_note: "読めないため、直すまでシャットダウンは止めません（「今チェック」とレポートは既定値で動きます）",
+                default_value: "既定",
+                changed_value: "変更",
+                none: "なし",
+                pause: "一時停止",
+                autostart: "Windows の起動時に開始",
+                autostart_this: "この exe を登録済み",
+                autostart_other: "別の exe を登録済み",
+                learned: "学習リスト",
+                proposals: "見張りの候補",
+                watched: "シャットダウンを遅らせた記録のある exe",
+                os: "Windows",
+                lang: "表示言語",
+                data: "データの場所",
                 eventlog: "System ログ",
                 eventlog_ok: "読めた",
-                autostart: "自動起動",
+                fast_startup: "高速スタートアップ",
                 on: "あり",
                 off: "なし",
-                fast_startup: "高速スタートアップ",
                 unknown: "不明",
-                pause: "一時停止",
-                learned: "学習リスト",
-                mode: "モード",
+                page_note: "設定ファイルの書き換えは、再起動しなくても次のシャットダウンの判定から効きます。このページは開いた時点のものです。",
             },
-            Lang::En => DoctorLabels {
-                version: "Version",
-                os: "Windows",
-                lang: "Display language",
-                data: "Data folder",
+            Lang::En => StatusLabels {
+                title: "Status and settings",
+                section_app: "ShutdownLens",
+                section_settings: "Settings",
+                section_guard: "Guard",
+                section_env: "Windows and data",
+                this_exe: "This exe",
+                exe: "Exe location",
+                pid: "PID",
+                started: "Running since",
+                resident: "Running in the tray",
+                resident_exe: "Tray exe",
+                resident_this: "this exe",
+                resident_none: "not running",
+                resident_old: "running (0.3 or earlier; does not report its version)",
+                resident_no_answer: "running, but not responding",
                 config: "Settings file",
                 config_ok: "read",
                 config_missing: "none (using defaults)",
+                config_error_note: "It can't be read, so shutdowns are not held until it is fixed (Check now and reports use the defaults)",
+                default_value: "default",
+                changed_value: "changed",
+                none: "none",
+                pause: "Pause",
+                autostart: "Start with Windows",
+                autostart_this: "this exe is registered",
+                autostart_other: "another exe is registered",
+                learned: "Learned list",
+                proposals: "Suggestions to watch",
+                watched: "Exe with a record of delaying shutdown",
+                os: "Windows",
+                lang: "Display language",
+                data: "Data folder",
                 eventlog: "System log",
                 eventlog_ok: "readable",
-                autostart: "Start with Windows",
+                fast_startup: "Fast startup",
                 on: "on",
                 off: "off",
-                fast_startup: "Fast startup",
                 unknown: "unknown",
-                pause: "Pause",
-                learned: "Learned list",
-                mode: "Mode",
+                page_note: "Changes to the settings file apply from the next shutdown check without a restart. This page shows the state when it was opened.",
             },
+        }
+    }
+
+    /// 常駐が動いている（版）。
+    pub fn status_running(self, version: &str) -> String {
+        match self {
+            Lang::Ja => format!("動いている（{version}）"),
+            Lang::En => format!("running ({version})"),
+        }
+    }
+
+    /// 学習リストの件数。
+    pub fn status_learned(self, approved: usize, rejected: usize) -> String {
+        match self {
+            Lang::Ja => format!("承認 {approved} 件、却下 {rejected} 件"),
+            Lang::En => format!("{approved} approved, {rejected} declined"),
+        }
+    }
+
+    /// 件数。
+    pub fn status_count(self, n: usize) -> String {
+        match self {
+            Lang::Ja => format!("{n} 件"),
+            Lang::En => n.to_string(),
+        }
+    }
+
+    /// System ログの件数。
+    pub fn status_events(self, ok: &str, n: usize) -> String {
+        match self {
+            Lang::Ja => format!("{ok}（直近 30 日のイベント {n} 件）"),
+            Lang::En => format!("{ok} ({n} events in the last 30 days)"),
+        }
+    }
+
+    /// 「今日だけ」の一時停止（日付）。
+    pub fn status_pause_day(self, day: &str) -> String {
+        match self {
+            Lang::Ja => format!("今日だけ（{day} の終わりまで）"),
+            Lang::En => format!("today only (until the end of {day})"),
         }
     }
 

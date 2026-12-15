@@ -6,6 +6,7 @@ pub mod autostart;
 pub mod console;
 pub mod evt;
 pub mod icon;
+pub mod instance;
 pub mod locale;
 pub mod power;
 pub mod process;

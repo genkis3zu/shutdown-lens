@@ -154,6 +154,11 @@ fn from_wide_nul(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
+/// プロセスの exe のパス（「状態と設定」で、動いている常駐の場所を出すため）。
+pub fn exe_path(pid: u32) -> Option<String> {
+    image_path(&open_limited(pid)?)
+}
+
 fn open_limited(pid: u32) -> Option<Owned> {
     // SAFETY: 読み取り専用の最小権限で開く。失敗は None。
     unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }

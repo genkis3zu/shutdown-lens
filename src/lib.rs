@@ -15,11 +15,13 @@ pub mod guard;
 pub mod history;
 pub mod i18n;
 pub mod icon;
+pub mod instance;
 pub mod logging;
 pub mod paths;
 pub mod render;
 pub mod report;
 pub mod reports;
+pub mod status;
 #[allow(unsafe_code)]
 pub mod sys;
 pub mod time;

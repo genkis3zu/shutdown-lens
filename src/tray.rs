@@ -18,23 +18,141 @@ use tracing::{info, warn};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
-use crate::config::{self, Config, Mode};
+use crate::config::{self, Config};
 use crate::detect::{Candidate, Level};
 use crate::guard::{self, Decision, Inputs, Pass};
 use crate::history::{self, EndRecord, GuardState, Learned, Pause, QueryDecision, QueryRecord};
 use crate::i18n::Lang;
+use crate::instance::{self, Takeover};
 use crate::render::mask_text;
 use crate::report::ShutdownKind;
 use crate::reports::{self, DisplayEnv};
 use crate::sys::power::{CloseResult, Operation};
 use crate::sys::window::{self, Handler, MenuItem, MenuKind, TrayEvent, WindowRef};
 use crate::time::{TimeZone, Timestamp};
-use crate::{icon, paths, render, sys};
+use crate::{icon, paths, render, status, sys};
 
-/// 同時に 1 つだけ動かすための mutex 名（同じログオンセッションの中で）
-const INSTANCE_NAME: &str = "Local\\ShutdownLens";
 const CLASS_RESIDENT: &str = "ShutdownLensGuard";
 const CLASS_SIMULATE: &str = "ShutdownLensSimulate";
+
+/// 同時に 1 つだけ動かすための mutex 名（同じログオンセッションの中で）と、常駐のウィンドウのタイトル。
+/// 開発・確認用に、環境変数 `SHUTDOWN_LENS_INSTANCE`（英数字と `-` だけ）で別の名前にできる
+/// （作者の PC で動いている常駐に触れずに、入れ替えを確かめるため）。
+struct InstanceNames {
+    mutex: String,
+    title: String,
+}
+
+impl InstanceNames {
+    fn from_env() -> Self {
+        let suffix = std::env::var("SHUTDOWN_LENS_INSTANCE").ok().filter(|s| {
+            !s.is_empty()
+                && s.len() <= 32
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+        match suffix {
+            Some(s) => Self {
+                mutex: format!("Local\\ShutdownLens.{s}"),
+                title: format!("ShutdownLens.{s}"),
+            },
+            None => Self {
+                mutex: "Local\\ShutdownLens".into(),
+                title: "ShutdownLens".into(),
+            },
+        }
+    }
+}
+
+/// 動いている常駐のウィンドウを探すための名前（`doctor` 用）。
+pub fn resident_window_title() -> String {
+    InstanceNames::from_env().title
+}
+
+pub const RESIDENT_CLASS: &str = CLASS_RESIDENT;
+
+/// 起動したときの、常駐の始め方。
+enum Start {
+    /// ほかに動いていない
+    Fresh(sys::single_instance::InstanceLock),
+    /// 古い常駐に終了してもらい、入れ替わった（古い方の版。0.3 以前なら `None`）
+    Replaced(sys::single_instance::InstanceLock, Option<String>),
+    /// 動いている方に任せて終了する
+    Quit,
+}
+
+/// すでに常駐が動いていれば、版を比べて入れ替えるか譲る（SPEC 4.8）。
+fn start_instance(names: &InstanceNames, ours: u32) -> Start {
+    let acquire = || sys::single_instance::acquire(&names.mutex);
+    if let Some(l) = acquire() {
+        return Start::Fresh(l);
+    }
+    // 向こうが起動の途中ならウィンドウがまだないので、少し待って探す
+    let deadline = Instant::now() + FIND_RESIDENT_WAIT;
+    let resident = loop {
+        if let Some(r) = sys::instance::find(CLASS_RESIDENT, &names.title) {
+            break Some(r);
+        }
+        if let Some(l) = acquire() {
+            return Start::Fresh(l);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let Some(resident) = resident else {
+        info!("常駐が動いているが、そのウィンドウが見つからないので終了");
+        return Start::Quit;
+    };
+    let answer = resident.version(QUERY_VERSION_TIMEOUT);
+    let their = answer.and_then(instance::version_text);
+    match instance::decide(answer, ours) {
+        Takeover::GiveUp => {
+            info!("動いている常駐が版の問い合わせに答えないので終了（答え: {answer:?}）");
+            Start::Quit
+        }
+        Takeover::Defer => {
+            info!(
+                "同じか新しい版（{}）が動いているので終了",
+                their.as_deref().unwrap_or("?")
+            );
+            if !resident.tell_another_started(ours) {
+                warn!("動いている常駐に知らせられない");
+            }
+            Start::Quit
+        }
+        Takeover::Replace => {
+            info!(
+                "古い版（{}）が動いているので、終了を頼んで入れ替える",
+                their.as_deref().unwrap_or("0.3 以前")
+            );
+            if !resident.request_exit() {
+                warn!("古い常駐に終了を頼めないので終了");
+                return Start::Quit;
+            }
+            let deadline = Instant::now() + REPLACE_WAIT;
+            loop {
+                if let Some(l) = acquire() {
+                    return Start::Replaced(l, their);
+                }
+                if Instant::now() >= deadline {
+                    warn!(
+                        "古い常駐が {} 秒たっても終わらないので終了",
+                        REPLACE_WAIT.as_secs()
+                    );
+                    return Start::Quit;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+/// 起動したときに、動いている常駐のウィンドウを探す時間（向こうが起動の途中のとき）
+const FIND_RESIDENT_WAIT: Duration = Duration::from_secs(3);
+/// 版の問い合わせの時間切れ
+const QUERY_VERSION_TIMEOUT: Duration = Duration::from_secs(2);
+/// 古い常駐に終了を頼んでから、終わるのを待つ時間
+const REPLACE_WAIT: Duration = Duration::from_secs(10);
 /// 自動起動を聞いたことの印（このファイルがあれば二度と聞かない）
 const ASKED_MARKER: &str = "autostart-asked";
 
@@ -49,10 +167,13 @@ const ID_SETTINGS: u32 = 8;
 const ID_PAUSE_ONCE: u32 = 9;
 const ID_PAUSE_TODAY: u32 = 10;
 const ID_RESUME: u32 = 11;
+const ID_STATUS_PAGE: u32 = 12;
 /// 別スレッドの「今チェック」が終わった知らせ（`WindowRef::post` の ID）
 const MSG_CHECK_DONE: u32 = 1;
 /// 学習リストの候補を聞き終わった知らせ
 const MSG_PROPOSALS_DONE: u32 = 2;
+/// 「状態と設定」で設定を読み直した知らせ（ツールチップを新しい設定に合わせる）
+const MSG_STATUS_DONE: u32 = 3;
 /// これより長く終わらない「今チェック」は見捨てて、やり直せるようにする
 const CHECK_STALE: Duration = Duration::from_secs(30);
 /// 閉じてから続行の確認に、これより後で答えたら、シャットダウンはやり直さない（閉じるだけ）
@@ -113,8 +234,7 @@ fn now_ms() -> i64 {
 
 /// 現地時刻の今日の日付（`2026-12-15`）。
 fn today() -> String {
-    let c = sys::tz::SystemTimeZone.to_local(Timestamp::from_unix_millis(now_ms()));
-    format!("{:04}-{:02}-{:02}", c.year, c.month, c.day)
+    sys::tz::SystemTimeZone.to_local(Timestamp::now()).date()
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -341,9 +461,11 @@ impl App {
 
     fn tip(&self) -> String {
         if self.pause.active() {
-            self.lang.tray_tip_paused().to_string()
+            self.lang.status_paused(self.version)
         } else {
-            self.lang.tray_tip(self.attention.as_deref())
+            let mode = lock(&self.config).mode;
+            self.lang
+                .tray_tip(self.version, mode, self.attention.as_deref())
         }
     }
 
@@ -387,6 +509,40 @@ impl App {
                 return;
             }
             sys::shell::open_in_background(out, |e| warn!("履歴を開けない: {e}"));
+        });
+    }
+
+    /// 「状態と設定」を HTML にして開く（SPEC 4.8。ファイル・レジストリ・イベントログは別スレッドで読む）。
+    fn open_status_page(&self, hwnd: HWND) {
+        let (lang, version) = (self.lang, self.version);
+        let resident = status::Resident::This {
+            pid: std::process::id(),
+            started_at: Some(lock(&self.state.state).started_at).filter(|t| *t > 0),
+        };
+        let known = status::Known {
+            proposals: Some(lock(&self.proposals).len()),
+            watched: Some(lock(&self.inputs).delayed.len()),
+        };
+        let config_slot = Arc::clone(&self.config);
+        let target = WindowRef::new(hwnd);
+        spawn_quietly("status-page", move || {
+            let st = status::collect(version, resident, known);
+            // 読み直した設定をメニューとツールチップにも使う（読めないときは前のまま）
+            if !matches!(st.config_state, status::ConfigState::Error(_)) {
+                *lock(&config_slot) = st.config.clone();
+                target.post(MSG_STATUS_DONE);
+            }
+            let Some(dir) = paths::data_dir() else {
+                return;
+            };
+            let env = DisplayEnv::new(lang, version);
+            let html = status::html(&st, &env.context());
+            let out = dir.join("status.html");
+            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&out, html)) {
+                warn!("状態と設定を書けない: {e}");
+                return;
+            }
+            sys::shell::open_in_background(out, |e| warn!("状態と設定を開けない: {e}"));
         });
     }
 
@@ -655,6 +811,7 @@ impl App {
         };
         let mut items = vec![
             item(ID_STATUS, &status, false),
+            item(ID_STATUS_PAGE, lang.menu_status_page(), true),
             sep(),
             item(ID_CHECK, lang.menu_check(), true),
             item(ID_REPORT, lang.menu_report(), self.report_path.is_some()),
@@ -684,6 +841,7 @@ impl App {
         items.push(item(ID_EXIT, lang.menu_exit(), true));
 
         match window::popup_menu(hwnd, &items) {
+            Some(ID_STATUS_PAGE) => self.open_status_page(hwnd),
             Some(ID_CHECK) => self.check_now(hwnd),
             Some(ID_REPORT) => self.open_report(hwnd),
             Some(ID_HISTORY) => self.open_history(),
@@ -1066,8 +1224,28 @@ impl Handler for App {
         match id {
             MSG_CHECK_DONE => self.show_check_result(hwnd),
             MSG_PROPOSALS_DONE => self.proposals_running = false,
+            MSG_STATUS_DONE => self.refresh_icon(hwnd),
             _ => {}
         }
+    }
+
+    fn another_started(&mut self, hwnd: HWND, their_version: u32) {
+        if self.simulate || !self.icon_shown {
+            return;
+        }
+        let their = instance::version_text(their_version);
+        info!(
+            "別の ShutdownLens（{}）が起動しようとして、こちらに譲った",
+            their.as_deref().unwrap_or("?")
+        );
+        let exe = std::env::current_exe()
+            .map(|p| mask_text(&p.display().to_string(), paths::user_profile().as_deref()))
+            .unwrap_or_default();
+        let (title, body) = self
+            .lang
+            .already_running(self.version, their.as_deref(), &exe);
+        window::tray_balloon(hwnd, &title, &body, false);
+        self.balloon = BalloonTarget::None;
     }
 }
 
@@ -1104,23 +1282,25 @@ fn autostart_command() -> Option<String> {
 }
 
 fn autostart_enabled(cmd: &str) -> bool {
-    sys::autostart::get().is_some_and(|v| same_command(&v, cmd))
-}
-
-/// Run キーの値が自分を指しているか（引用符と大文字小文字の違いは無視）。
-fn same_command(registered: &str, ours: &str) -> bool {
-    let norm = |s: &str| s.trim().trim_matches('"').to_lowercase();
-    norm(registered) == norm(ours)
+    sys::autostart::get().is_some_and(|v| status::same_command(&v, cmd))
 }
 
 /// 常駐する。メニューの「終了」か、シャットダウンまで戻らない。
 pub fn run(lang: Lang, version: &'static str) -> Result<()> {
-    let Some(_lock) = sys::single_instance::acquire(INSTANCE_NAME) else {
-        info!("すでに動いているので終了");
-        return Ok(());
+    let names = InstanceNames::from_env();
+    let ours = instance::version_code(version).unwrap_or(0);
+    let (_lock, replaced) = match start_instance(&names, ours) {
+        Start::Fresh(l) => (l, None),
+        Start::Replaced(l, old) => (l, Some(old)),
+        Start::Quit => return Ok(()),
     };
+    info!("常駐を始める（{version}）");
     let env = DisplayEnv::new(lang, version);
     let mut app = App::new(lang, version, false);
+    if let Some(old) = replaced {
+        app.startup_notices
+            .push(lang.replaced(old.as_deref(), version));
+    }
 
     // ウィンドウを作る前に読む（このときはまだシャットダウンの問い合わせは来ない）
     let loaded = config::load(paths::config_file().as_deref());
@@ -1232,7 +1412,7 @@ pub fn run(lang: Lang, version: &'static str) -> Result<()> {
     if !window::request_first_shutdown_notification() {
         warn!("SetProcessShutdownParameters に失敗");
     }
-    window::create(CLASS_RESIDENT, Box::new(app))?;
+    window::create(CLASS_RESIDENT, &names.title, ours, Box::new(app))?;
     window::run_message_loop();
     info!("終了");
     Ok(())
@@ -1267,7 +1447,8 @@ pub fn simulate(lang: Lang, version: &'static str, lparam: u32) -> Result<Simula
         delayed,
         learned: learned.approved_set(),
     };
-    let hwnd = window::create(CLASS_SIMULATE, Box::new(app))?;
+    // 版の問い合わせには答えない（常駐ではないので）
+    let hwnd = window::create(CLASS_SIMULATE, "ShutdownLens.simulate", 0, Box::new(app))?;
     let start = Instant::now();
     let allowed = window::send_query_end_session(hwnd, lparam);
     let elapsed = start.elapsed();
@@ -1281,34 +1462,4 @@ pub fn simulate(lang: Lang, version: &'static str, lparam: u32) -> Result<Simula
         reason_text,
         last: LAST_QUERY.with(|l| l.borrow_mut().take()),
     })
-}
-
-/// 設定の mode（`doctor` 用）。
-pub fn mode_name(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Ask => "ask",
-        Mode::Notify => "notify",
-        Mode::Off => "off",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn same_command_ignores_quotes_and_case() {
-        assert!(same_command(
-            r#""C:\Tools\shutdown-lens.exe""#,
-            r#""c:\tools\Shutdown-Lens.exe""#
-        ));
-        assert!(same_command(
-            r"C:\Tools\shutdown-lens.exe",
-            r#""C:\Tools\shutdown-lens.exe""#
-        ));
-        assert!(!same_command(
-            r#""D:\old\shutdown-lens.exe""#,
-            r#""C:\Tools\shutdown-lens.exe""#
-        ));
-    }
 }

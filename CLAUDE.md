@@ -25,6 +25,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 cargo deny check
+./scripts/package.ps1      # 配布用の zip・SHA256SUMS.txt・winget マニフェストを dist\ に作る
 ```
 
 ## コーディング規約

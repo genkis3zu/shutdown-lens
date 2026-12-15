@@ -7,7 +7,7 @@ Windows のシャットダウンや再起動が「止まる」「終わらない
 
 特に、Windows 標準の「このアプリがシャットダウンを妨げています」画面に出てこない、**ウィンドウを持たないプロセス**（MCP サーバー、Node/Python の開発サーバー、常駐スクリプトなど）に名前を付けて知らせるのが目的です。
 
-> **開発中です（v0.3、正式リリース前）。** 配布用の exe はまだありません。使うときはソースからビルドしてください（[ビルド](#ビルド)）。
+> **開発中です（v0.4、正式リリース前）。** 配布用の zip は GitHub の [Releases](https://github.com/genkis3zu/shutdown-lens/releases) に置きます（署名はまだありません）。なければソースからビルドしてください（[ビルド](#ビルド)）。
 
 English summary is [at the bottom](#english).
 
@@ -54,17 +54,19 @@ English summary is [at the bottom](#english).
 | `shutdown-lens report [--open] [--out <file>]` | 前回のシャットダウンのレポートを表示し、HTML を保存する |
 | `shutdown-lens check` | 今シャットダウンしたら止めるプロセスと、見張っているプロセスを、理由付きで一覧にする |
 | `shutdown-lens history` | シャットダウンの履歴を表示する |
-| `shutdown-lens doctor` | 動作環境を診断する（設定の読み込み、イベントログ、自動起動、高速スタートアップなど） |
+| `shutdown-lens doctor` | 状態と設定を表示する（動いている常駐の版と場所、効いている設定と既定値から変えたもの、イベントログ、自動起動、高速スタートアップなど） |
 | `shutdown-lens --simulate [--critical\|--logoff]` | シャットダウンの問い合わせを自分のウィンドウに送り、止めるかを確かめる（本物のシャットダウンは起きない） |
 | `shutdown-lens --uninstall` | Windows の起動時の自動開始を解除する |
 
-トレイアイコンを右クリックすると、次のものが使えます：今シャットダウンしたら止まる？／前回のレポートを開く／履歴を開く／見張りの候補（あるときだけ）／一時停止（次の 1 回だけ・今日だけ）／設定ファイルを開く／Windows の起動時に開始する／終了。アイコンは、監視中は青、前回のシャットダウンに問題があったときは橙、一時停止中は灰色です。
+トレイアイコンを右クリックすると、次のものが使えます：状態と設定／今シャットダウンしたら止まる？／前回のレポートを開く／履歴を開く／見張りの候補（あるときだけ）／一時停止（次の 1 回だけ・今日だけ）／設定ファイルを開く／Windows の起動時に開始する／終了。アイコンは、監視中は青、前回のシャットダウンに問題があったときは橙、一時停止中は灰色です。アイコンにマウスを載せると版と状態が出ます。
+
+「状態と設定」は、動いている版と exe の場所、常駐を始めた時刻、効いている設定（1 つずつ、既定値か変えたものか）、一時停止、自動起動の登録などを 1 ページにまとめて開きます。
 
 exe はコンソール窓を出さない種類で作っているので、PowerShell から CLI として使うと、出力がプロンプトの後に表示されることがあります。
 
 ### 設定
 
-トレイのメニューの「設定ファイルを開く」で、説明付きの `%APPDATA%\ShutdownLens\config.toml` が開きます（なければ作ります）。書き換えは再起動しなくても次のシャットダウンから効きます。書き方を間違えると既定の設定で動き、トレイ通知で知らせます。
+トレイのメニューの「設定ファイルを開く」で、説明付きの `%APPDATA%\ShutdownLens\config.toml` が開きます（なければ作ります）。書き換えは再起動しなくても次のシャットダウンから効きます。書き方を間違えると、直すまでシャットダウンは止めず、トレイ通知で知らせます（「状態と設定」でもエラーが見られます）。
 
 ```toml
 mode = "ask"                  # ask（止める）| notify（止めずに記録だけ）| off（何もしない）
@@ -78,6 +80,22 @@ ignore = ['C:\Users\*\AppData\Roaming\Elgato\StreamDeck\*']  # 絶対に止め�
 [close]
 grace_seconds = 5             # 閉じてから続行で、強制終了するまで待つ秒数
 ```
+
+## 入れ方と版の上げ方
+
+1. [Releases](https://github.com/genkis3zu/shutdown-lens/releases) から `shutdown-lens-<版>-x64.zip` を落とし、好きな場所（例：`%LOCALAPPDATA%\Programs\ShutdownLens`）に展開します
+2. `shutdown-lens.exe` を起動します。初回だけ、Windows の起動時に自動で開始するか聞きます
+
+署名していないので、初めて起動するときに「Windows によって PC が保護されました」と出ることがあります（［詳細情報］→［実行］）。ウイルス対策ソフトに止められることもあります。落とした zip が本物かは、次のどちらかで確かめられます。
+
+```powershell
+Get-FileHash shutdown-lens-0.4.0-x64.zip -Algorithm SHA256   # リリースの SHA256SUMS.txt と比べる
+gh attestation verify shutdown-lens-0.4.0-x64.zip --repo genkis3zu/shutdown-lens   # GitHub Actions がこのリポジトリのソースからビルドしたことを確かめる
+```
+
+**版を上げる**：新しい exe を起動すると、動いている古い版は終了し、新しい版に入れ替わります（トレイ通知で知らせます）。同じ場所の exe を上書きするときは、先にトレイから「終了」してください（動いている exe は上書きできません）。今動いている版は、トレイアイコンにマウスを載せる、メニューの先頭の行、「状態と設定」、`shutdown-lens doctor` のどれでも分かります。
+
+winget での配布は準備中です（v1.0 で申請する予定）。
 
 ## 動作環境
 
@@ -101,7 +119,10 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 cargo deny check
+./scripts/package.ps1   # 配布用：dist\ に zip、SHA256SUMS.txt、winget のマニフェスト
 ```
+
+`v*` のタグを push すると、GitHub Actions がソースからビルドして、zip と SHA256 と Build Provenance を付けた下書きのリリースを作ります（公開は確かめてから手で行います）。
 
 署名していない新しい exe は、ウイルス対策ソフトに疑われることがあります（自分でビルドしたものも同じです）。対策の方針は [docs/SPEC.md](docs/SPEC.md) の 8.1 にあります。
 
@@ -116,10 +137,11 @@ cargo deny check
 | `%LOCALAPPDATA%\ShutdownLens\learned.json` | 学習リスト（見張る・見張らないと答えた exe） |
 | `%LOCALAPPDATA%\ShutdownLens\pause.json` | 一時停止の状態 |
 | `%LOCALAPPDATA%\ShutdownLens\autostart-asked` | 自動起動をすでに聞いたことの印 |
+| `%LOCALAPPDATA%\ShutdownLens\status.html` | 「状態と設定」のページ（開いたときに作る） |
 | `%APPDATA%\ShutdownLens\config.toml` | 設定（「設定ファイルを開く」を使ったときだけ） |
+| `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` の `ShutdownLens` | 自動起動（選んだときだけ） |
 
 これらは手元で使うためのファイルで、実際のパス（ユーザー名を含む）がそのまま入っています。人に見せるときは、レポートの「フォーラムや AI に貼る用」の欄や `history` の表示を使ってください（ユーザー名を伏せてあります）。
-| `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` の `ShutdownLens` | 自動起動（選んだときだけ） |
 
 ## 消し方
 
@@ -137,12 +159,15 @@ cargo deny check
 - Guard が実際のシャットダウンを止める動作と、閉じてから続行でシャットダウンをやり直す動作は、まだ仮想マシンで確かめていません
 - 管理者権限で動いているプロセスは、閉じてから続行で閉じられません（そのときはシャットダウンをやり直さず、知らせます）
 
-まだないもの（予定）：署名済みの配布と winget（v1.0）。詳しくは [docs/SPEC.md](docs/SPEC.md) の 10 章。
+- 署名していないため、SmartScreen やウイルス対策ソフトに止められることがあります。作者の PC（ノートン 360）では、ビルドしたばかりの exe を引数なしで起動すると、動き始めるまで 25 秒ほど待たされました（引数ありのコマンドは待たされない）
+
+まだないもの（予定）：署名と winget への申請、仮想マシンでの結合テストの実施（v1.0。手順は [docs/VM-TEST.md](docs/VM-TEST.md)）。詳しくは [docs/SPEC.md](docs/SPEC.md) の 10 章。
 
 ## 仕様と開発
 
 - 仕様：[docs/SPEC.md](docs/SPEC.md)
 - 開発のルール：[CLAUDE.md](CLAUDE.md)
+- 仮想マシンでの結合テストの手順：[docs/VM-TEST.md](docs/VM-TEST.md)
 - テストには作者の PC のイベントログ（ユーザー名・コンピューター名・SID は伏せたもの）を使っています：`tests/fixtures/`
 - 脆弱性の報告：[SECURITY.md](SECURITY.md)
 
@@ -154,13 +179,70 @@ MIT または Apache-2.0 のどちらかを選べます（[LICENSE-MIT](LICENSE-
 
 ## English
 
-ShutdownLens is a small Windows tray app (work in progress, v0.3, no release yet) that helps when a shutdown or restart gets stuck.
+ShutdownLens is a small Windows tray app for shutdowns and restarts that get stuck or take too long. It is a work in progress (v0.4, unsigned).
 
-- **After a stuck shutdown**, it reads the Windows event log at the next start and reports how the last shutdown ended (normal, slow, stuck, or a crash without a shutdown), with the processes that delayed it.
-- **Before a shutdown**, it holds the shutdown with a reason on the standard Windows screen when a windowless interpreter (`python.exe`, `node.exe`, …) that has delayed a shutdown in the last 30 days is still running. You can cancel and close it, or shut down anyway.
+### What it does
 
-It needs no administrator rights, makes no network connections, installs no driver or service, and never blocks a shutdown when its own check fails, panics or takes longer than one second.
+- **After a stuck shutdown**, it reads the Windows event log at the next start and reports how the last shutdown ended (normal, slow, stuck, or a crash without a shutdown) and which processes delayed it (winsrvext 100), with services that did not stop and apps that stopped responding. Problems are announced with a tray notification that opens an HTML report. User names in paths are replaced with `%USERPROFILE%`.
+- **Before a shutdown**, it holds the shutdown with a reason on the standard Windows screen when one of these is still running: a windowless interpreter (`python.exe`, `node.exe`, `uv.exe`, `java.exe`, …) that delayed a shutdown in the last 30 days, anything in the `include` list of the settings, or an exe you approved from the tray's suggestions. You can cancel and go back, or shut down anyway. After you cancel, it offers to close those processes and redo the restart or shutdown.
+- It never holds a critical shutdown, a sign-out, an installer's request to close apps, a Windows Update restart, or a shutdown while paused or with `mode = "notify"` / `"off"`.
 
-Build with `cargo build --release` (Rust stable, MSVC build tools and the Windows SDK). After you cancel a held shutdown, it can close those processes and restart the shutdown for you. Settings live in `%APPDATA%\ShutdownLens\config.toml` (modes, include and ignore lists). Commands: `shutdown-lens` (tray), `report`, `check`, `history`, `doctor`, `--simulate`, `--uninstall`. The UI is available in Japanese and English (chosen from the Windows display language).
+### Promises
+
+No administrator rights, no network connections, no telemetry, no driver or service. If its own check fails, panics or takes longer than one second, it lets the shutdown continue.
+
+### Install and upgrade
+
+1. Download `shutdown-lens-<version>-x64.zip` from [Releases](https://github.com/genkis3zu/shutdown-lens/releases), extract it anywhere (for example `%LOCALAPPDATA%\Programs\ShutdownLens`) and run `shutdown-lens.exe`. The first time, it asks whether to start with Windows.
+2. The exe is not signed yet, so SmartScreen ("Windows protected your PC" → More info → Run anyway) or antivirus software may stop it. Check the download with `Get-FileHash` against `SHA256SUMS.txt`, or with `gh attestation verify <zip> --repo genkis3zu/shutdown-lens` (proves GitHub Actions built it from this repository).
+3. To upgrade, start the new exe: the running older version exits and the new one takes over (a tray notification says so). To overwrite the exe in place, exit it from the tray first.
+
+To see which version is running: hover over the tray icon, look at the first line of the tray menu, open **Status and settings** from the menu, or run `shutdown-lens doctor`. The status page lists the running version and exe location, when it started, each setting in effect (default or changed), pause, start-with-Windows, and the learned list.
+
+A winget package is planned for v1.0. To build from source: `cargo build --release` (Rust stable, MSVC build tools and the Windows SDK); `./scripts/package.ps1` makes the zip, `SHA256SUMS.txt` and winget manifests in `dist\`.
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `shutdown-lens` | Stay in the tray (replaces an older running version) |
+| `shutdown-lens report [--open] [--out <file>]` | Report on the last shutdown and save the HTML |
+| `shutdown-lens check` | List the processes that would hold a shutdown now, and why |
+| `shutdown-lens history` | Shutdown history |
+| `shutdown-lens doctor` | Status and settings (running version, settings in effect, event log, start with Windows, fast startup) |
+| `shutdown-lens --simulate [--critical\|--logoff]` | Send a shutdown query to its own window and show the decision (no real shutdown) |
+| `shutdown-lens --uninstall` | Stop starting with Windows |
+
+### Settings
+
+**Open the settings file** in the tray menu opens `%APPDATA%\ShutdownLens\config.toml` with comments (it is created if missing). Changes apply from the next shutdown check without a restart. If the file has a mistake, ShutdownLens does not hold shutdowns until it is fixed and tells you with a tray notification.
+
+```toml
+mode = "ask"                  # ask (hold) | notify (only record) | off
+block_on_update_restart = false
+slow_threshold_seconds = 60
+
+[detect]
+include = ['my-server.exe']                                  # always hold for these (exe name or path, * and ? allowed)
+ignore = ['C:\Users\*\AppData\Roaming\Elgato\StreamDeck\*']  # never hold for these
+
+[close]
+grace_seconds = 5             # how long "close and continue" waits before forcing a process to exit
+```
+
+### Files and removal
+
+Everything is under `%LOCALAPPDATA%\ShutdownLens` (reports, logs, history, state, learned list, pause) and `%APPDATA%\ShutdownLens\config.toml`, plus the `ShutdownLens` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` if you chose to start with Windows. To remove it: exit from the tray, run `shutdown-lens --uninstall`, then delete the exe and those two folders.
+
+### Known limits
+
+- A hang in the kernel or a driver cannot be undone; you only get the report at the next start.
+- Forced shutdowns (`shutdown /f`) and critical shutdowns cannot be held.
+- The standard Windows screen cannot get extra buttons; only the reason text.
+- Most recorded delays are about 5 seconds each. If something else stalls the shutdown for longer, the Guard cannot prevent it.
+- Processes running as administrator cannot be closed by "close and continue".
+- Holding a real shutdown and redoing it after "close and continue" have not yet been tested in a virtual machine (procedure: [docs/VM-TEST.md](docs/VM-TEST.md)).
+
+The UI is in Japanese and English (chosen from the Windows display language). The full specification (Japanese) is [docs/SPEC.md](docs/SPEC.md).
 
 Licensed under either MIT or Apache-2.0.

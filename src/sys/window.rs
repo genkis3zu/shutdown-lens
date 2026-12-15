@@ -65,11 +65,18 @@ pub trait Handler {
     fn taskbar_created(&mut self, hwnd: HWND);
     /// `WindowRef::post` で送られた知らせ（別スレッドの処理が終わった等）。
     fn app_message(&mut self, _hwnd: HWND, _id: u32) {}
+    /// 別の ShutdownLens が起動しようとして、こちらに譲った（`their_version` は向こうの版の数）。
+    fn another_started(&mut self, _hwnd: HWND, _their_version: u32) {}
 }
 
 thread_local! {
     static HANDLER: RefCell<Option<Box<dyn Handler>>> = RefCell::new(None);
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    /// 版の問い合わせ（`sys::instance::QUERY_VERSION`）の番号と、答える版の数
+    static QUERY_VERSION: Cell<u32> = const { Cell::new(0) };
+    static VERSION_CODE: Cell<u32> = const { Cell::new(0) };
+    /// 別の ShutdownLens が起動しようとしたことの知らせ（`sys::instance::ANOTHER_STARTED`）の番号
+    static ANOTHER_STARTED: Cell<u32> = const { Cell::new(0) };
 }
 
 /// 処理側を取り出して呼ぶ。入れ子で呼ばれたとき（取り出し中）と panic したときは `None`。
@@ -107,11 +114,21 @@ pub fn request_first_shutdown_notification() -> bool {
 }
 
 /// 非表示のトップレベルウィンドウを作る。表示はしない。
-pub fn create(class_name: &str, handler: Box<dyn Handler>) -> windows::core::Result<HWND> {
+/// `title` は、二重に起動したときに `sys::instance::find` で探すのに使う。
+/// `version_code` は版の問い合わせへの答え（0 なら答えない）。
+pub fn create(
+    class_name: &str,
+    title: &str,
+    version_code: u32,
+    handler: Box<dyn Handler>,
+) -> windows::core::Result<HWND> {
     HANDLER.with(|c| *c.borrow_mut() = Some(handler));
     // SAFETY: 定数の文字列を登録するだけ。
     let msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     TASKBAR_CREATED.with(|c| c.set(msg));
+    QUERY_VERSION.with(|c| c.set(super::instance::register(super::instance::QUERY_VERSION)));
+    VERSION_CODE.with(|c| c.set(version_code));
+    ANOTHER_STARTED.with(|c| c.set(super::instance::register(super::instance::ANOTHER_STARTED)));
 
     // SAFETY: None は自分の exe。
     let instance = unsafe { GetModuleHandleW(None) }?.into();
@@ -130,7 +147,7 @@ pub fn create(class_name: &str, handler: Box<dyn Handler>) -> windows::core::Res
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             &class,
-            &HSTRING::from("ShutdownLens"),
+            &HSTRING::from(title),
             WS_OVERLAPPED,
             0,
             0,
@@ -382,6 +399,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
         m if m != 0 && m == TASKBAR_CREATED.with(Cell::get) => {
             with_handler(|h| h.taskbar_created(hwnd));
+            LRESULT(0)
+        }
+        // 版の問い合わせには、処理側を通さずに答える（メニュー表示中などの入れ子でも答えられるように）
+        m if m != 0 && m == QUERY_VERSION.with(Cell::get) => {
+            LRESULT(VERSION_CODE.with(Cell::get) as isize)
+        }
+        m if m != 0 && m == ANOTHER_STARTED.with(Cell::get) => {
+            with_handler(|h| h.another_started(hwnd, wparam.0 as u32));
             LRESULT(0)
         }
         // SAFETY: 受け取った引数をそのまま渡す。

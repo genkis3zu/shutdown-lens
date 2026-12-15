@@ -1,6 +1,6 @@
 [package]
 name = "shutdown-lens"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Windows のシャットダウンが止まる原因を、止まる前に名前で知らせ、止まった後にレポートする"

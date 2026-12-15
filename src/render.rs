@@ -389,7 +389,7 @@ fn status_class(outcome: &Outcome) -> &'static str {
     }
 }
 
-const STYLE: &str = r#"
+pub(crate) const STYLE: &str = r#"
 :root { color-scheme: light dark; --fg: #1f2328; --muted: #59636e; --bg: #ffffff; --card: #f6f8fa; --line: #d1d9e0;
   --ok: #1a7f37; --warn: #9a6700; --bad: #cf222e; --unknown: #59636e; }
 @media (prefers-color-scheme: dark) { :root { --fg: #e6edf3; --muted: #9198a1; --bg: #0d1117; --card: #151b23; --line: #3d444d;
@@ -863,7 +863,7 @@ mod tests {
             cand(Some("watcher"), "node.exe", None, Level::Watch),
         ];
         let s = check_text(&cands, Lang::Ja, Some("C:\\Users\\taro"));
-        assert!(s.starts_with("## 止める（過去 30 日"), "{s}");
+        assert!(s.starts_with("## 止める（遅らせた記録"), "{s}");
         assert!(
             s.contains(
                 "- mail-hub-mcp（python.exe）  [記録あり]  pid 42\n  %USERPROFILE%\\x\\python.exe"

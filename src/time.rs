@@ -20,6 +20,14 @@ impl Timestamp {
         self.0
     }
 
+    /// 今の時刻（OS の時計）。
+    pub fn now() -> Self {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        Self(ms)
+    }
+
     /// FILETIME の値から作る。0 は「記録なし」として `None`。
     pub fn from_filetime(ticks: u64) -> Option<Self> {
         if ticks == 0 {
@@ -129,6 +137,11 @@ impl CivilTime {
             "{:04}{:02}{:02}-{:02}{:02}{:02}",
             self.year, self.month, self.day, self.hour, self.minute, self.second
         )
+    }
+
+    /// `2026-12-15`
+    pub fn date(&self) -> String {
+        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
     }
 
     /// `13:19:51`

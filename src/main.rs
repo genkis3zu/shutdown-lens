@@ -15,11 +15,11 @@ use anyhow::{Result, anyhow};
 use shutdown_lens::cli::{self, ArgError, Command};
 use shutdown_lens::config;
 use shutdown_lens::guard::{Decision, Inputs};
-use shutdown_lens::history::{self, GuardState, Learned, Pause};
+use shutdown_lens::history::{self, GuardState, Learned};
 use shutdown_lens::i18n::Lang;
 use shutdown_lens::render::mask_text;
 use shutdown_lens::reports::{self, DisplayEnv};
-use shutdown_lens::{eventlog, guard, logging, paths, render, sys, tray};
+use shutdown_lens::{guard, logging, paths, render, status, sys, tray};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -161,88 +161,16 @@ fn history_command(lang: Lang) -> Result<()> {
 }
 
 fn doctor_command(lang: Lang) -> Result<()> {
-    let l = lang.doctor_labels();
-    let profile = paths::user_profile();
-    let mask = |p: &std::path::Path| mask_text(&p.display().to_string(), profile.as_deref());
-    let line = |label: &str, value: &str| println!("{label}: {value}");
-
-    line(l.version, VERSION);
-    const NT: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
-    let build = sys::reg::hklm_string(NT, "CurrentBuild").unwrap_or_default();
-    let name = match build.parse::<u32>() {
-        Ok(b) if b >= 22_000 => "Windows 11",
-        Ok(_) => "Windows 10",
-        Err(_) => l.unknown,
-    };
-    let display = sys::reg::hklm_string(NT, "DisplayVersion").unwrap_or_default();
-    line(l.os, &format!("{name} {display} (build {build})"));
-    line(l.lang, lang.code());
-    line(
-        l.data,
-        &paths::data_dir().map(|p| mask(&p)).unwrap_or_default(),
-    );
-
-    let config_path = paths::config_file();
-    let loaded = config::load(config_path.as_deref());
-    let config_state = match (&config_path, &loaded.error) {
-        (_, Some(e)) => mask_text(e, profile.as_deref()),
-        (Some(p), None) if p.exists() => l.config_ok.to_string(),
-        _ => l.config_missing.to_string(),
-    };
-    line(
-        l.config,
-        &format!(
-            "{} — {config_state}",
-            config_path.as_deref().map(mask).unwrap_or_default()
-        ),
-    );
-    line(l.mode, tray::mode_name(loaded.config.mode));
-
-    let events = eventlog::read_recent(eventlog::DEFAULT_DAYS);
-    line(
-        l.eventlog,
-        &match events {
-            Ok(ev) => format!("{}（{}）", l.eventlog_ok, ev.len()),
-            Err(e) => e.to_string(),
+    let env = DisplayEnv::new(lang, VERSION);
+    let title = tray::resident_window_title();
+    let resident = status::query_resident(
+        status::ResidentWindow {
+            class: tray::RESIDENT_CLASS,
+            title: &title,
         },
+        env.user_profile.as_deref(),
     );
-
-    line(
-        l.autostart,
-        &match sys::autostart::get() {
-            Some(cmd) => format!("{} — {}", l.on, mask_text(&cmd, profile.as_deref())),
-            None => l.off.to_string(),
-        },
-    );
-    let hiberboot = sys::reg::hklm_dword(
-        r"SYSTEM\CurrentControlSet\Control\Session Manager\Power",
-        "HiberbootEnabled",
-    );
-    line(
-        l.fast_startup,
-        match hiberboot {
-            Some(1) => l.on,
-            Some(_) => l.off,
-            None => l.unknown,
-        },
-    );
-    let pause: Pause = paths::pause_file()
-        .as_deref()
-        .and_then(history::read_json)
-        .unwrap_or_default();
-    let pause_text = match (pause.once, pause.day.as_deref()) {
-        (true, _) => lang.menu_pause_once().to_string(),
-        (false, Some(day)) => format!("{}（{day}）", lang.menu_pause_today()),
-        (false, None) => l.off.to_string(),
-    };
-    line(l.pause, &pause_text);
-    let learned: Learned = paths::learned_file()
-        .as_deref()
-        .and_then(history::read_json)
-        .unwrap_or_default();
-    line(
-        l.learned,
-        &format!("+{} / -{}", learned.approved.len(), learned.rejected.len()),
-    );
+    let st = status::collect(VERSION, resident, status::Known::default());
+    print!("{}", status::text(&st, &env.context()));
     Ok(())
 }
