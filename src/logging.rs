@@ -1,15 +1,20 @@
 //! ログ（tracing）。`%LOCALAPPDATA%\ShutdownLens\logs\shutdown-lens.log` に 1MB × 3 世代。
 //!
-//! ログが書けなくても本体の動作は止めない。
+//! ログが書けなくても本体の動作は止めない。ファイルへの書き込みは専用のスレッドが行い、
+//! ログを出す側（シャットダウンの問い合わせに答える UI スレッドなど）はディスクを待たない。
+//! 書き込みが追いつかないときは、そのログを捨てる。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::thread;
 
 pub const FILE_NAME: &str = "shutdown-lens.log";
 pub const MAX_BYTES: u64 = 1024 * 1024;
 pub const GENERATIONS: usize = 3;
+/// 書き込み待ちにためておけるログの件数。超えた分は捨てる。
+const QUEUE_LEN: usize = 1024;
 
 /// 大きさで世代交代するファイル。`name`、`name.1`、`name.2` … の順に古くなる。
 pub struct RotatingFile {
@@ -86,14 +91,52 @@ impl Write for RotatingFile {
     }
 }
 
+/// ログを書き込みスレッドに渡すだけの書き手。待たずに戻り、満杯なら捨てる。
+#[derive(Clone)]
+pub struct NonBlocking(SyncSender<Vec<u8>>);
+
+impl Write for NonBlocking {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.0.try_send(buf.to_vec()) {
+            Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                Ok(buf.len())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `sink` に書き込むスレッドを立て、そこへ渡す書き手を返す。
+pub fn spawn_writer<W: Write + Send + 'static>(
+    mut sink: W,
+    queue_len: usize,
+) -> io::Result<NonBlocking> {
+    let (tx, rx) = sync_channel::<Vec<u8>>(queue_len);
+    thread::Builder::new()
+        .name("log-writer".into())
+        .spawn(move || {
+            for buf in rx {
+                let _ = sink.write_all(&buf);
+                let _ = sink.flush();
+            }
+        })?;
+    Ok(NonBlocking(tx))
+}
+
 /// ログを始める。`dir` が `None` か開けなければ、ログなしで続ける。
 pub fn init(dir: Option<&Path>) {
     let Some(dir) = dir else { return };
     let Ok(file) = RotatingFile::open(dir, FILE_NAME, MAX_BYTES, GENERATIONS) else {
         return;
     };
+    let Ok(writer) = spawn_writer(file, QUEUE_LEN) else {
+        return;
+    };
     let _ = tracing_subscriber::fmt()
-        .with_writer(Mutex::new(file))
+        .with_writer(move || writer.clone())
         .with_ansi(false)
         .with_target(false)
         .with_max_level(tracing::Level::INFO)
@@ -103,6 +146,30 @@ pub fn init(dir: Option<&Path>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 書き込みが止まっていても、書き手は待たずに戻る
+    #[test]
+    fn non_blocking_never_waits() {
+        struct Stuck(std::sync::mpsc::Receiver<()>);
+        impl Write for Stuck {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                // 送り手が落ちるまで止まる
+                let _ = self.0.recv();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let mut w = spawn_writer(Stuck(wait), 2).unwrap();
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            assert_eq!(w.write(b"line\n").unwrap(), 5);
+        }
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        drop(release);
+    }
 
     #[test]
     fn rotates_by_size_and_keeps_generations() {

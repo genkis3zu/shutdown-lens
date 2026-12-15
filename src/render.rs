@@ -16,24 +16,90 @@ pub struct Context<'a> {
     pub version: &'a str,
 }
 
-/// パスが `profile` で始まっていたら、その部分を `%USERPROFILE%` に置き換える（大文字小文字は区別しない）。
-pub fn mask_user_profile(path: &str, profile: Option<&str>) -> String {
-    let Some(profile) = profile.map(|p| p.trim_end_matches(['\\', '/'])) else {
-        return path.to_string();
-    };
-    if profile.is_empty() {
-        return path.to_string();
+/// ユーザーのフォルダー名として伏せないもの（小文字）。
+const SHARED_PROFILE_DIRS: &[&str] = &["public", "default", "default user", "all users"];
+/// 伏せたユーザー名の代わりに入れる文字列。
+const MASKED_USER: &str = "<user>";
+
+/// パスの続きとみなす文字か（`C:\Users\taro` の後ろに `2` が続けば別のフォルダー）。
+fn continues_name(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+/// 外から来た文字列（パス、エラーダイアログの本文など）に含まれるユーザー名を伏せる。
+/// - 自分の `%USERPROFILE%` の値は、文字列のどこにあっても `%USERPROFILE%` に置き換える
+/// - それ以外の `\Users\名前`（別のユーザー）は、名前を `<user>` に置き換える
+///
+/// 大文字小文字は区別しない（ASCII のみ。日本語のユーザー名はそのまま比べる）。
+pub fn mask_text(text: &str, profile: Option<&str>) -> String {
+    let mut s = text.to_string();
+    if let Some(profile) = profile.map(|p| p.trim_end_matches(['\\', '/']))
+        && !profile.is_empty()
+    {
+        s = replace_profile(&s, profile);
     }
-    match path.get(..profile.len()) {
-        Some(head) if head.eq_ignore_ascii_case(profile) => {
-            let rest = &path[profile.len()..];
-            if rest.is_empty() || rest.starts_with(['\\', '/']) {
-                format!("%USERPROFILE%{rest}")
-            } else {
-                path.to_string()
-            }
+    mask_other_users(&s)
+}
+
+fn replace_profile(s: &str, profile: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let end = i + profile.len();
+        if s.is_char_boundary(i)
+            && s.is_char_boundary(end.min(s.len()))
+            && end <= s.len()
+            && s[i..end].eq_ignore_ascii_case(profile)
+            && !s[end..].chars().next().is_some_and(continues_name)
+        {
+            out.push_str("%USERPROFILE%");
+            i = end;
+            continue;
         }
-        _ => path.to_string(),
+        let ch = s[i..].chars().next().unwrap_or_default();
+        out.push(ch);
+        i += ch.len_utf8().max(1);
+    }
+    out
+}
+
+fn mask_other_users(s: &str) -> String {
+    const MAX_NAME: usize = 64;
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    loop {
+        let found = rest
+            .char_indices()
+            .find(|&(i, _)| {
+                rest[i..].get(..7).is_some_and(|w| {
+                    w.eq_ignore_ascii_case("\\users\\") || w.eq_ignore_ascii_case("/users/")
+                })
+            })
+            .map(|(i, _)| i);
+        let Some(pos) = found else {
+            out.push_str(rest);
+            return out;
+        };
+        let after = pos + 7;
+        out.push_str(&rest[..after]);
+        let tail = &rest[after..];
+        let name_len: usize = tail
+            .chars()
+            .take_while(|c| {
+                !matches!(
+                    c,
+                    '\\' | '/' | '"' | '\'' | '<' | '>' | '|' | '\r' | '\n' | '\t' | '。' | '、'
+                )
+            })
+            .take(MAX_NAME)
+            .map(char::len_utf8)
+            .sum();
+        let name = &tail[..name_len];
+        let keep = name.is_empty()
+            || name.starts_with(['%', '<'])
+            || SHARED_PROFILE_DIRS.contains(&name.to_lowercase().as_str());
+        out.push_str(if keep { name } else { MASKED_USER });
+        rest = &tail[name_len..];
     }
 }
 
@@ -145,12 +211,9 @@ fn details(report: &Report, ctx: &Context<'_>) -> Vec<(&'static str, String)> {
             t.label_started,
             format!("{}（{}）", time(ctx, s.time), lang.kind(&s.kind)),
         ));
-        rows.push((
-            t.label_initiator,
-            mask_user_profile(&s.initiator, ctx.user_profile),
-        ));
+        rows.push((t.label_initiator, mask_text(&s.initiator, ctx.user_profile)));
         if !s.reason.is_empty() {
-            rows.push((t.label_reason, s.reason.clone()));
+            rows.push((t.label_reason, mask_text(&s.reason, ctx.user_profile)));
         }
         if s.attempts > 1 {
             rows.push((t.label_attempts, lang.times(s.attempts)));
@@ -203,7 +266,7 @@ pub fn text(report: &Report, ctx: &Context<'_>) -> String {
                 file_name(&d.path),
                 lang.delay_line(d.count, d.total_ms),
                 hms(ctx, d.first_at),
-                mask_user_profile(&d.path, ctx.user_profile)
+                mask_text(&d.path, ctx.user_profile)
             );
         }
     }
@@ -213,7 +276,7 @@ pub fn text(report: &Report, ctx: &Context<'_>) -> String {
             let _ = writeln!(
                 out,
                 "- {} — {} ({}, {})",
-                s.service,
+                mask_text(&s.service, ctx.user_profile),
                 service_desc(s.event_id, lang),
                 s.event_id,
                 hms(ctx, s.at)
@@ -226,16 +289,22 @@ pub fn text(report: &Report, ctx: &Context<'_>) -> String {
             let _ = writeln!(
                 out,
                 "- {} ({})\n  {}",
-                h.app,
+                mask_text(&h.app, ctx.user_profile),
                 hms(ctx, h.at),
-                mask_user_profile(&h.path, ctx.user_profile)
+                mask_text(&h.path, ctx.user_profile)
             );
         }
     }
     if !report.popups.is_empty() {
         let _ = writeln!(out, "\n## {} (Application Popup 26)", t.section_popups);
         for p in &report.popups {
-            let _ = writeln!(out, "- {}: {} ({})", p.caption, p.message, hms(ctx, p.at));
+            let _ = writeln!(
+                out,
+                "- {}: {} ({})",
+                mask_text(&p.caption, ctx.user_profile),
+                mask_text(&p.message, ctx.user_profile),
+                hms(ctx, p.at)
+            );
         }
     }
     if !report.com_timeouts.is_empty() {
@@ -244,7 +313,7 @@ pub fn text(report: &Report, ctx: &Context<'_>) -> String {
             let _ = writeln!(
                 out,
                 "- {} — {} ({})",
-                c.server,
+                mask_text(&c.server, ctx.user_profile),
                 lang.times(c.count),
                 hms(ctx, c.first_at)
             );
@@ -347,7 +416,7 @@ pub fn html(report: &Report, ctx: &Context<'_>) -> String {
                 e(file_name(&d.path)),
                 e(&lang.delay_line(d.count, d.total_ms)),
                 e(&hms(ctx, d.first_at)),
-                e(&mask_user_profile(&d.path, ctx.user_profile))
+                e(&mask_text(&d.path, ctx.user_profile))
             );
             for hint in hints(&d.path, lang) {
                 let _ = write!(h, "<span class=\"hint\">{}</span>", e(hint));
@@ -367,7 +436,7 @@ pub fn html(report: &Report, ctx: &Context<'_>) -> String {
             let _ = writeln!(
                 h,
                 "<li><span class=\"name\">{}</span><span class=\"meta\">{} · {} · {}</span></li>",
-                e(&s.service),
+                e(&mask_text(&s.service, ctx.user_profile)),
                 e(service_desc(s.event_id, lang)),
                 s.event_id,
                 e(&hms(ctx, s.at))
@@ -386,9 +455,9 @@ pub fn html(report: &Report, ctx: &Context<'_>) -> String {
             let _ = writeln!(
                 h,
                 "<li><span class=\"name\">{}</span><span class=\"meta\">{}</span><br><code>{}</code></li>",
-                e(&a.app),
+                e(&mask_text(&a.app, ctx.user_profile)),
                 e(&hms(ctx, a.at)),
-                e(&mask_user_profile(&a.path, ctx.user_profile))
+                e(&mask_text(&a.path, ctx.user_profile))
             );
         }
         h.push_str("</ul>\n</section>\n");
@@ -404,9 +473,9 @@ pub fn html(report: &Report, ctx: &Context<'_>) -> String {
             let _ = writeln!(
                 h,
                 "<li><span class=\"name\">{}</span><span class=\"meta\">{}</span><br>{}</li>",
-                e(&p.caption),
+                e(&mask_text(&p.caption, ctx.user_profile)),
                 e(&hms(ctx, p.at)),
-                e(&p.message)
+                e(&mask_text(&p.message, ctx.user_profile))
             );
         }
         h.push_str("</ul>\n</section>\n");
@@ -423,7 +492,7 @@ pub fn html(report: &Report, ctx: &Context<'_>) -> String {
             let _ = writeln!(
                 h,
                 "<li><code>{}</code><span class=\"meta\">{} · {}</span></li>",
-                e(&c.server),
+                e(&mask_text(&c.server, ctx.user_profile)),
                 e(&lang.times(c.count)),
                 e(&hms(ctx, c.first_at))
             );
@@ -462,7 +531,10 @@ pub fn html(report: &Report, ctx: &Context<'_>) -> String {
 
 /// 候補 1 つの呼び名（「mail-hub-mcp（python.exe）」）。
 pub fn candidate_label(c: &Candidate, lang: Lang) -> String {
-    lang.process_label(c.name.as_deref(), &c.exe_name, c.parent_name.as_deref())
+    crate::detect::one_line(
+        &lang.process_label(c.name.as_deref(), &c.exe_name, c.parent_name.as_deref()),
+        160,
+    )
 }
 
 /// 呼び名ごとにまとめる（venv の python.exe は親子 2 つになるので 1 つに数える）。並びは最初に出た順。
@@ -498,15 +570,24 @@ const MAX_BLOCK_REASON: usize = 255;
 
 /// Windows 標準の画面に出す理由文。
 pub fn block_reason(cands: &[Candidate], lang: Lang) -> String {
-    let text = lang.block_reason(&names_summary(cands, lang, 1));
-    if text.encode_utf16().count() <= MAX_BLOCK_REASON {
+    fit_utf16(
+        lang.block_reason(&names_summary(cands, lang, 1)),
+        MAX_BLOCK_REASON,
+    )
+}
+
+/// UTF-16 で `max` 単位を超えたら切って「…」を付ける（名前は 160 文字までなので通常は切れない。念のため）。
+fn fit_utf16(text: String, max: usize) -> String {
+    if text.encode_utf16().count() <= max {
         return text;
     }
     let mut out = String::new();
+    let mut units = 0;
     for ch in text.chars() {
-        if out.encode_utf16().count() + ch.len_utf16() > MAX_BLOCK_REASON - 1 {
+        if units + ch.len_utf16() > max.saturating_sub(1) {
             break;
         }
+        units += ch.len_utf16();
         out.push(ch);
     }
     out.push('…');
@@ -527,7 +608,7 @@ pub fn check_text(cands: &[Candidate], lang: Lang, user_profile: Option<&str>) -
             let path = c
                 .exe_path
                 .as_deref()
-                .map(|p| mask_user_profile(p, user_profile))
+                .map(|p| mask_text(p, user_profile))
                 .unwrap_or_default();
             let _ = writeln!(
                 out,
@@ -604,9 +685,15 @@ mod tests {
     fn block_reason_fits_the_os_limit() {
         let long = "あ".repeat(400);
         let cands = [cand(Some(&long), "python.exe", None, Level::Block)];
-        let r = block_reason(&cands, Lang::Ja);
-        assert_eq!(r.encode_utf16().count(), MAX_BLOCK_REASON);
-        assert!(r.ends_with('…'));
+        for lang in [Lang::Ja, Lang::En] {
+            let r = block_reason(&cands, lang);
+            assert!(r.encode_utf16().count() <= MAX_BLOCK_REASON, "{r}");
+        }
+        // 上限を超えたときの切り方（サロゲートペアを途中で切らない）
+        let cut = fit_utf16("😀".repeat(200), MAX_BLOCK_REASON);
+        assert_eq!(cut.encode_utf16().count(), 254 + 1);
+        assert!(cut.ends_with('…'));
+        assert_eq!(fit_utf16("short".into(), 10), "short");
     }
 
     #[test]
@@ -673,25 +760,44 @@ mod tests {
     }
 
     #[test]
-    fn masks_only_whole_profile_prefix() {
+    fn masks_profile_anywhere_and_other_users() {
         let p = Some("C:\\Users\\taro\\");
+        let m = |s: &str| mask_text(s, p);
         assert_eq!(
-            mask_user_profile("c:\\users\\TARO\\AppData\\x.exe", p),
+            m("c:\\users\\TARO\\AppData\\x.exe"),
             "%USERPROFILE%\\AppData\\x.exe"
         );
+        assert_eq!(m("C:\\Users\\taro"), "%USERPROFILE%");
+        // 文の途中にあっても伏せる
         assert_eq!(
-            mask_user_profile("C:\\Users\\taro2\\x.exe", p),
-            "C:\\Users\\taro2\\x.exe"
+            m("ファイル C:\\Users\\Taro\\a.txt を開けません"),
+            "ファイル %USERPROFILE%\\a.txt を開けません"
         );
-        assert_eq!(mask_user_profile("C:\\Users\\taro", p), "%USERPROFILE%");
-        assert_eq!(mask_user_profile("D:\\x.exe", p), "D:\\x.exe");
+        // 名前が続く別のフォルダーは自分ではないが、別のユーザーとして伏せる
+        assert_eq!(m("C:\\Users\\taro2\\x.exe"), "C:\\Users\\<user>\\x.exe");
+        assert_eq!(m("D:\\Users\\hanako\\x"), "D:\\Users\\<user>\\x");
+        assert_eq!(m("C:/Users/Ken Ito/x"), "C:/Users/<user>/x");
+        // 共有のフォルダーはそのまま
         assert_eq!(
-            mask_user_profile("C:\\Users\\taro\\x", None),
-            "C:\\Users\\taro\\x"
+            m("C:\\Users\\Public\\Desktop"),
+            "C:\\Users\\Public\\Desktop"
         );
-        assert_eq!(mask_user_profile("C:\\x", Some("")), "C:\\x");
-        // 先頭がマルチバイトでも落ちない
-        assert_eq!(mask_user_profile("あいう", p), "あいう");
+        assert_eq!(m("D:\\x.exe"), "D:\\x.exe");
+        assert_eq!(
+            mask_text("C:\\Users\\taro\\x", None),
+            "C:\\Users\\<user>\\x"
+        );
+        assert_eq!(mask_text("C:\\x", Some("")), "C:\\x");
+        // 日本語のユーザー名と、マルチバイトの文字列
+        assert_eq!(
+            mask_text(
+                "C:\\Users\\太郎\\x と C:\\Users\\花子\\y",
+                Some("C:\\Users\\太郎")
+            ),
+            "%USERPROFILE%\\x と C:\\Users\\<user>\\y"
+        );
+        assert_eq!(m("あいう"), "あいう");
+        assert_eq!(m("末尾 C:\\Users\\"), "末尾 C:\\Users\\");
     }
 
     #[test]
@@ -738,6 +844,45 @@ mod tests {
         assert!(!h.to_lowercase().contains("taro"));
         // 外部のリソースを読まない
         assert!(!h.contains("http://") && !h.contains("https://"));
+    }
+
+    #[test]
+    fn every_external_string_is_masked() {
+        use crate::report::{AppHang, ComTimeout, Popup, ServiceProblem};
+        let mut r = stuck_report();
+        let at = ts("2026-12-15T04:20:00Z");
+        r.popups.push(Popup {
+            caption: "C:\\Users\\taro\\app.exe - エラー".into(),
+            message: "C:\\Users\\hanako\\data.db を開けません".into(),
+            at,
+        });
+        r.hangs.push(AppHang {
+            app: "C:\\Users\\taro\\tool.exe".into(),
+            path: "C:\\Users\\hanako\\tool.exe".into(),
+            at,
+        });
+        r.services.push(ServiceProblem {
+            event_id: 7011,
+            service: "svc C:\\Users\\taro".into(),
+            at,
+        });
+        r.com_timeouts.push(ComTimeout {
+            server: "C:\\Users\\hanako\\com.dll".into(),
+            count: 1,
+            first_at: at,
+        });
+        if let Some(s) = r.start.as_mut() {
+            s.reason = "C:\\Users\\taro\\x".into();
+        }
+        for lang in [Lang::Ja, Lang::En] {
+            for out in [text(&r, &ctx(lang)), html(&r, &ctx(lang))] {
+                let lower = out.to_lowercase();
+                assert!(
+                    !lower.contains("taro") && !lower.contains("hanako"),
+                    "{out}"
+                );
+            }
+        }
     }
 
     #[test]

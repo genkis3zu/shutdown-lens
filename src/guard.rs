@@ -41,6 +41,8 @@ pub enum Pass {
     Critical,
     Logoff,
     CloseApp,
+    /// トレイアイコンを出せていない（存在が見えない状態では止めない。SPEC 8.1）
+    NoTrayIcon,
     WindowsUpdate,
     NothingToBlock,
     TimedOut,
@@ -118,7 +120,7 @@ pub fn scan(delayed: &HashSet<String>) -> anyhow::Result<Vec<Candidate>> {
         session_id,
         delayed_paths: delayed,
     };
-    let procs = sys::process::snapshot(|name| rules.is_interpreter(name))?;
+    let procs = sys::process::snapshot(|name| rules.is_interpreter(name), session_id)?;
     Ok(detect::find_candidates(&procs, &rules))
 }
 

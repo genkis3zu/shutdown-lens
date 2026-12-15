@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -18,7 +18,7 @@ use crate::detect::{Candidate, Level};
 use crate::guard::{self, Decision};
 use crate::i18n::Lang;
 use crate::reports::{self, DisplayEnv};
-use crate::sys::window::{self, Handler, MenuItem, MenuKind, TrayEvent};
+use crate::sys::window::{self, Handler, MenuItem, MenuKind, TrayEvent, WindowRef};
 use crate::{icon, paths, render, sys};
 
 /// 同時に 1 つだけ動かすための mutex 名（同じログオンセッションの中で）
@@ -33,6 +33,8 @@ const ID_CHECK: u32 = 2;
 const ID_REPORT: u32 = 3;
 const ID_AUTOSTART: u32 = 4;
 const ID_EXIT: u32 = 5;
+/// 別スレッドの「今チェック」が終わった知らせ（`WindowRef::post` の ID）
+const MSG_CHECK_DONE: u32 = 1;
 
 /// `--simulate` で判定にわざと入れる失敗（環境変数 SHUTDOWN_LENS_FAULT）。
 #[derive(Debug, Clone, Copy)]
@@ -112,8 +114,15 @@ struct App {
     /// 起動時に通知を出すか（同じシャットダウンでは 1 回だけ）
     notify_on_start: bool,
     icons: Option<Icons>,
+    /// トレイアイコンを出せているか。出せていない間は Guard を素通しにする（SPEC 8.1）
+    icon_shown: bool,
+    /// 「今チェック」の結果（別スレッドが書き、`app_message` で受け取る）
+    check_result: CheckSlot,
+    check_running: bool,
     balloon: BalloonTarget,
 }
+
+type CheckSlot = Arc<Mutex<Option<Result<Vec<Candidate>, String>>>>;
 
 impl App {
     fn current_icon(&self) -> HICON {
@@ -128,9 +137,10 @@ impl App {
         self.lang.tray_tip(self.attention.as_deref())
     }
 
-    fn add_icon(&self, hwnd: HWND) {
-        if !window::tray_add(hwnd, self.current_icon(), &self.tip()) {
-            warn!("トレイアイコンを出せない");
+    fn add_icon(&mut self, hwnd: HWND) {
+        self.icon_shown = window::tray_add(hwnd, self.current_icon(), &self.tip());
+        if !self.icon_shown {
+            warn!("トレイアイコンを出せない（出せるまで Guard は止めない）");
         }
     }
 
@@ -146,8 +156,37 @@ impl App {
         }
     }
 
+    /// 「今チェック」を別スレッドで始める（UI スレッドを止めず、シャットダウンの問い合わせにすぐ答えるため）。
     fn check_now(&mut self, hwnd: HWND) {
-        match guard::scan(&self.delayed) {
+        if self.check_running {
+            return;
+        }
+        self.check_running = true;
+        let delayed = Arc::clone(&self.delayed);
+        let slot = Arc::clone(&self.check_result);
+        let target = WindowRef::new(hwnd);
+        let spawned = std::thread::Builder::new()
+            .name("check-now".into())
+            .spawn(move || {
+                let result = guard::scan(&delayed).map_err(|e| format!("{e:#}"));
+                if let Ok(mut s) = slot.lock() {
+                    *s = Some(result);
+                }
+                target.post(MSG_CHECK_DONE);
+            });
+        if let Err(e) = spawned {
+            self.check_running = false;
+            warn!("今チェックを始められない: {e}");
+        }
+    }
+
+    /// 「今チェック」の結果を通知する。
+    fn show_check_result(&mut self, hwnd: HWND) {
+        self.check_running = false;
+        let Some(result) = self.check_result.lock().ok().and_then(|mut s| s.take()) else {
+            return;
+        };
+        match result {
             Ok(cands) => {
                 let block: Vec<Candidate> = cands
                     .iter()
@@ -173,7 +212,7 @@ impl App {
                 );
                 self.balloon = BalloonTarget::None;
             }
-            Err(e) => warn!("今チェックに失敗: {e:#}"),
+            Err(e) => warn!("今チェックに失敗: {e}"),
         }
     }
 
@@ -300,6 +339,13 @@ impl Handler for App {
 
     fn query_end_session(&mut self, hwnd: HWND, lparam: u32) -> bool {
         let start = Instant::now();
+        if !self.simulate && !self.icon_shown {
+            info!("WM_QUERYENDSESSION: 素通し（トレイアイコンを出せていない）");
+            let decision = Decision::Allow(guard::Pass::NoTrayIcon);
+            let elapsed = start.elapsed();
+            LAST_QUERY.with(|l| *l.borrow_mut() = Some(LastQuery { decision, elapsed }));
+            return true;
+        }
         let delayed = Arc::clone(&self.delayed);
         let fault = if self.simulate {
             Fault::from_env()
@@ -376,6 +422,12 @@ impl Handler for App {
             self.add_icon(hwnd);
         }
     }
+
+    fn app_message(&mut self, hwnd: HWND, id: u32) {
+        if id == MSG_CHECK_DONE {
+            self.show_check_result(hwnd);
+        }
+    }
 }
 
 /// Run キーに書くコマンド（自分の exe を引用符で囲む）。
@@ -445,6 +497,9 @@ pub fn run(lang: Lang, version: &'static str) -> Result<()> {
         attention,
         notify_on_start,
         icons: Some(Icons::new()),
+        icon_shown: false,
+        check_result: CheckSlot::default(),
+        check_running: false,
         balloon: BalloonTarget::None,
     };
     window::create(CLASS_RESIDENT, Box::new(app))?;
@@ -481,6 +536,9 @@ pub fn simulate(lang: Lang, version: &'static str, lparam: u32) -> Result<Simula
         attention: None,
         notify_on_start: false,
         icons: None,
+        icon_shown: false,
+        check_result: CheckSlot::default(),
+        check_running: false,
         balloon: BalloonTarget::None,
     };
     let hwnd = window::create(CLASS_SIMULATE, Box::new(app))?;

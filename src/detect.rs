@@ -323,8 +323,34 @@ fn first_positional(args: &[String], with_value: &[&str], stop: &[&str]) -> Opti
     None
 }
 
+/// 表示名の長さの上限（文字数）。
+const MAX_NAME_CHARS: usize = 80;
+
+/// 改行などの制御文字を空白に置き換え、`max` 文字を超えたら切って「…」を付ける。
+/// 他のプロセスのコマンドラインに由来する文字列を、理由文やログに 1 行で出すために使う。
+pub fn one_line(s: &str, max: usize) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= max {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 /// コマンドラインから、人が見て分かる名前を作る（SPEC 4.4）。作れなければ `None`。
+/// 名前は 1 行・80 文字以内にする。
 pub fn display_name(command_line: &str) -> Option<String> {
+    raw_display_name(command_line)
+        .map(|n| one_line(&n, MAX_NAME_CHARS))
+        .filter(|n| !n.is_empty())
+}
+
+fn raw_display_name(command_line: &str) -> Option<String> {
     let args = split_command_line(command_line);
     let exe = file_name(args.first()?).to_lowercase();
     let exe = exe.trim_end_matches(".exe");
@@ -546,6 +572,20 @@ mod tests {
         for (cl, want) in cases {
             assert_eq!(display_name(cl).as_deref(), want, "{cl}");
         }
+    }
+
+    #[test]
+    fn names_are_single_line_and_bounded() {
+        assert_eq!(
+            display_name("python.exe -m \"evil\r\nINFO fake log line\"").as_deref(),
+            Some("evil  INFO fake log line")
+        );
+        let long = format!("python.exe {}.py", "a".repeat(200));
+        let name = display_name(&long).unwrap();
+        assert_eq!(name.chars().count(), 80);
+        assert!(name.ends_with('…'));
+        assert_eq!(one_line("\t x \u{7}", 10), "x");
+        assert_eq!(display_name("python.exe -m \"\r\n\""), None);
     }
 
     #[test]

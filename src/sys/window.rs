@@ -34,6 +34,9 @@ use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use super::copy_to_wide_buf;
 
 const CALLBACK_MSG: u32 = WM_APP + 1;
+/// `WindowRef::post` で使うメッセージ（`APP_MSG + id`）
+const APP_MSG: u32 = WM_APP + 0x100;
+const APP_MSG_MAX_ID: u32 = 0xFF;
 const ICON_ID: u32 = 1;
 /// キーボードでの選択（NIN_SELECT | NINF_KEY）
 const NIN_KEYSELECT: u32 = NIN_SELECT | 0x1;
@@ -60,6 +63,8 @@ pub trait Handler {
     fn tray(&mut self, hwnd: HWND, event: TrayEvent);
     /// エクスプローラーが再起動した（トレイアイコンを出し直す）。
     fn taskbar_created(&mut self, hwnd: HWND);
+    /// `WindowRef::post` で送られた知らせ（別スレッドの処理が終わった等）。
+    fn app_message(&mut self, _hwnd: HWND, _id: u32) {}
 }
 
 thread_local! {
@@ -73,6 +78,26 @@ fn with_handler<R>(f: impl FnOnce(&mut dyn Handler) -> R) -> Option<R> {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *h)));
     HANDLER.with(|c| *c.borrow_mut() = Some(h));
     r.ok()
+}
+
+/// 別スレッドからウィンドウに知らせるための参照（HWND はスレッドをまたいで渡せないので数値で持つ）。
+#[derive(Debug, Clone, Copy)]
+pub struct WindowRef(isize);
+
+impl WindowRef {
+    pub fn new(hwnd: HWND) -> Self {
+        Self(hwnd.0 as isize)
+    }
+
+    /// ウィンドウのスレッドで `Handler::app_message(id)` を呼ばせる。待たずに戻る。
+    pub fn post(self, id: u32) -> bool {
+        if id > APP_MSG_MAX_ID {
+            return false;
+        }
+        let hwnd = HWND(self.0 as *mut core::ffi::c_void);
+        // SAFETY: PostMessageW はどのスレッドから呼んでもよい。ウィンドウがもうなければ失敗するだけ。
+        unsafe { PostMessageW(Some(hwnd), APP_MSG + id, WPARAM(0), LPARAM(0)) }.is_ok()
+    }
 }
 
 /// アプリの中で最初にシャットダウンの通知を受け取るようにする（0x3FF はアプリ用の最も早い順位）。
@@ -349,6 +374,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             tray_remove(hwnd);
             // SAFETY: このスレッドのメッセージループを終わらせるだけ。
             unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        m if (APP_MSG..=APP_MSG + APP_MSG_MAX_ID).contains(&m) => {
+            with_handler(|h| h.app_message(hwnd, m - APP_MSG));
             LRESULT(0)
         }
         m if m != 0 && m == TASKBAR_CREATED.with(Cell::get) => {

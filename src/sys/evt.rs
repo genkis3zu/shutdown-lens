@@ -5,7 +5,9 @@ use windows::Win32::System::EventLog::{
     EVT_HANDLE, EvtClose, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryReverseDirection,
     EvtRender, EvtRenderEventXml,
 };
-use windows::core::{HRESULT, HSTRING};
+use windows::core::HSTRING;
+
+use super::is_win32_error;
 
 /// EvtNext 1 回の待ち時間の上限（ミリ秒）。
 const NEXT_TIMEOUT_MS: u32 = 10_000;
@@ -20,12 +22,6 @@ impl Drop for Handle {
         // SAFETY: Evt* が返した有効なハンドルで、閉じるのはここだけ。
         let _ = unsafe { EvtClose(self.0) };
     }
-}
-
-/// HRESULT_FROM_WIN32 と同じ変換で、エラーが `code` か確かめる。
-fn is(e: &windows::core::Error, code: windows::Win32::Foundation::WIN32_ERROR) -> bool {
-    const FACILITY_WIN32: u32 = 7;
-    e.code() == HRESULT::from_components(1, FACILITY_WIN32, code.0 & 0xFFFF)
 }
 
 /// 読む順と件数。
@@ -60,7 +56,7 @@ pub fn query_xml(
         let r = unsafe { EvtNext(results.0, &mut batch, NEXT_TIMEOUT_MS, 0, &mut returned) };
         match r {
             Ok(()) => {}
-            Err(e) if is(&e, ERROR_NO_MORE_ITEMS) => break,
+            Err(e) if is_win32_error(&e, ERROR_NO_MORE_ITEMS) => break,
             Err(e) => return Err(e),
         }
         // 受け取ったハンドルは、途中でエラーになっても必ず閉じる
@@ -96,7 +92,7 @@ fn render_xml(event: &EVT_HANDLE) -> windows::core::Result<String> {
     };
     match r {
         Ok(()) => return Ok(String::new()),
-        Err(e) if is(&e, ERROR_INSUFFICIENT_BUFFER) => {}
+        Err(e) if is_win32_error(&e, ERROR_INSUFFICIENT_BUFFER) => {}
         Err(e) => return Err(e),
     }
 
