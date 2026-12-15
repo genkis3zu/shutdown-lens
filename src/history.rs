@@ -27,15 +27,19 @@ pub fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     }
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("{}.{n}.tmp", std::process::id()));
-    {
+    let result = (|| {
         let mut f = File::create(&tmp)?;
         serde_json::to_writer_pretty(&mut f, value)?;
         f.write_all(b"\n")?;
         f.sync_all()?;
-    }
-    fs::rename(&tmp, path).inspect_err(|_| {
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    // どこで失敗しても一時ファイルを残さない
+    if result.is_err() {
         let _ = fs::remove_file(&tmp);
-    })
+    }
+    result
 }
 
 /// JSON を読む。ないか読めなければ `None`。

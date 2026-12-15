@@ -117,6 +117,7 @@ pub fn close_process(
         return CloseResult::AlreadyGone;
     }
 
+    // 見えるウィンドウがあれば、送れたかどうかにかかわらず猶予を待つ（予告した猶予を飛ばさない）
     if post_close_to_windows(pid) > 0 {
         let ms = u32::try_from(grace.as_millis()).unwrap_or(u32::MAX);
         // SAFETY: 同上。
@@ -137,7 +138,7 @@ pub fn close_process(
     }
 }
 
-/// `pid` の見えるトップレベルウィンドウに WM_CLOSE を送る。送った数を返す。
+/// `pid` の見えるトップレベルウィンドウに WM_CLOSE を送る。見つけたウィンドウの数を返す（送れなかったものも数える）。
 /// ウィンドウのハンドルは取っておかず、持ち主を確かめたその場で送る（ハンドルの使い回しの間を狭くする）。
 fn post_close_to_windows(pid: u32) -> usize {
     let mut target: (u32, usize) = (pid, 0);
@@ -153,11 +154,10 @@ extern "system" fn close_if_owned(hwnd: HWND, lparam: LPARAM) -> BOOL {
     // SAFETY: owner はスタック上の変数。hwnd は EnumWindows が渡した有効なウィンドウ。
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
     // SAFETY: 同上。持ち主と表示を確かめた直後に、引数なしの WM_CLOSE を送るだけ（待たない）。
-    if owner == target.0
-        && unsafe { IsWindowVisible(hwnd) }.as_bool()
-        && unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
-    {
+    if owner == target.0 && unsafe { IsWindowVisible(hwnd) }.as_bool() {
         target.1 += 1;
+        // SAFETY: 同上。
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
     BOOL(1)
 }
@@ -247,9 +247,11 @@ impl Drop for ShutdownPrivilege {
         // 変わったもの（previous に入ったもの）だけを元に戻す。PrivilegeCount が 0 なら元から有効だった
         if self.previous.PrivilegeCount > 0 {
             // SAFETY: previous は AdjustTokenPrivileges が書いた有効な構造体。
-            let _ = unsafe {
+            if let Err(e) = unsafe {
                 AdjustTokenPrivileges(self.token.0, false, Some(&self.previous), 0, None, None)
-            };
+            } {
+                tracing::warn!("SeShutdownPrivilege を元に戻せない: {e}");
+            }
         }
     }
 }

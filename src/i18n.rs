@@ -834,6 +834,17 @@ Data folder: %LOCALAPPDATA%\\ShutdownLens (no network access)
         }
     }
 
+    pub fn closed_body_stale(self) -> &'static str {
+        match self {
+            Lang::Ja => {
+                "確認から時間がたったか、別のシャットダウンの操作があったので、シャットダウンはやり直していません。"
+            }
+            Lang::En => {
+                "Too much time passed since the question, or another shutdown was started, so the shutdown was not restarted."
+            }
+        }
+    }
+
     pub fn history_title(self) -> &'static str {
         match self {
             Lang::Ja => "シャットダウンの履歴",

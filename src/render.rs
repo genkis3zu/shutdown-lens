@@ -41,6 +41,11 @@ pub fn mask_text(text: &str, profile: Option<&str>) -> String {
         && !profile.is_empty()
     {
         s = replace_profile(&s, profile);
+        // TOML のエラー文などに出る、区切りが重なった書き方（`D:\\Profiles\\名前`）も伏せる
+        let doubled = profile.replace('\\', "\\\\");
+        if doubled != profile {
+            s = replace_profile(&s, &doubled);
+        }
     }
     mask_other_users(&s)
 }
@@ -992,6 +997,15 @@ mod tests {
         assert_eq!(m("D:\\Profiles\\taro yamada\\x"), "D:\\Profiles\\<user>\\x");
         assert_eq!(m("D:\\Profiles\\taro\\x"), "%USERPROFILE%\\x");
         assert_eq!(m("D:\\Profiles\\TARO"), "%USERPROFILE%");
+        // 区切りが重なった書き方（TOML のエラー文）
+        assert_eq!(
+            m(r#"include = ["D:\\Profiles\\taro\\x.exe"]"#),
+            r#"include = ["%USERPROFILE%\\x.exe"]"#
+        );
+        assert_eq!(
+            m(r#"["D:\\Profiles\\taro yamada\\x.exe"]"#),
+            r#"["D:\\Profiles\\<user>\\x.exe"]"#
+        );
         // 区切りのないプロファイル（異常な値）でも落ちない
         assert_eq!(mask_text("taro x", Some("taro")), "taro x");
     }

@@ -55,6 +55,8 @@ const MSG_CHECK_DONE: u32 = 1;
 const MSG_PROPOSALS_DONE: u32 = 2;
 /// これより長く終わらない「今チェック」は見捨てて、やり直せるようにする
 const CHECK_STALE: Duration = Duration::from_secs(30);
+/// 閉じてから続行の確認に、これより後で答えたら、シャットダウンはやり直さない（閉じるだけ）
+const CLOSE_ANSWER_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// WM_ENDSESSION で状態ファイルを書き終わるのを待つ最長時間
 const END_WRITE_WAIT: Duration = Duration::from_millis(300);
 
@@ -186,10 +188,18 @@ impl StateFile {
         }
     }
 
-    /// 別スレッドで書く。
-    fn update_in_background(&self, f: impl FnOnce(&mut GuardState) + Send + 'static) {
+    /// 別スレッドで書く。そのときまでに次の問い合わせ（番号 `seq` より後）が来ていたら書かない。
+    fn update_in_background(
+        &self,
+        current_seq: &Arc<AtomicU64>,
+        seq: u64,
+        f: impl FnOnce(&mut GuardState) + Send + 'static,
+    ) {
         let me = self.clone();
-        spawn_quietly("state-write", move || me.update(f));
+        let current = Arc::clone(current_seq);
+        spawn_quietly("state-write", move || {
+            me.update_if(|| current.load(Ordering::SeqCst) == seq, f)
+        });
     }
 }
 
@@ -437,8 +447,10 @@ impl App {
         } else {
             QueryDecision::Pass
         };
+        // record_pass は UI スレッドで、問い合わせの処理の中で呼ばれるので、いまの番号がこの問い合わせのもの
+        let seq = self.query_seq.load(Ordering::SeqCst);
         self.state
-            .update_in_background(move |s| match s.query.as_mut() {
+            .update_in_background(&self.query_seq, seq, move |s| match s.query.as_mut() {
                 // 今回の判定スレッドが書いた記録なら、判定だけ書き直す
                 Some(q) if q.at >= started_ms - 1_000 => {
                     q.decision = decision;
@@ -755,32 +767,43 @@ impl App {
             );
             return;
         }
-        let running = Arc::clone(&self.close_running);
+        // 終わったら（途中で戻っても、スレッドを作れなくても）進行中の印を下ろす
+        struct Done(Arc<AtomicBool>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let done = Done(Arc::clone(&self.close_running));
         let lang = self.lang;
         let grace_secs = lock(&self.config).close.grace_seconds;
         let grace = Duration::from_secs(u64::from(grace_secs));
         let resume_once = Arc::clone(&self.resume_once);
         let state = self.state.clone();
+        // 確認を出した時点の問い合わせの番号。答えるまでに新しい問い合わせがあれば、やり直さない
+        let query_seq = Arc::clone(&self.query_seq);
+        let seq_at_offer = query_seq.load(Ordering::SeqCst);
+        let offered_at = Instant::now();
         spawn_quietly("close-and-continue", move || {
-            /// 終わったら（途中で戻っても）進行中の印を下ろす
-            struct Done(Arc<AtomicBool>);
-            impl Drop for Done {
-                fn drop(&mut self) {
-                    self.0.store(false, Ordering::SeqCst);
-                }
-            }
-            let _done = Done(running);
+            let _done = done;
             let profile = paths::user_profile();
 
-            // 呼び名ごとに、数とパスを示す（同じ名前の複数のプロセスも数で分かるように）
+            // 呼び名ごとに、数とパスを示す（同じ名前の複数のプロセスも数で分かるように。パスは違うものをすべて）
             let mut lines: Vec<String> = Vec::new();
             for (label, n) in render::unique_labels(&cands, lang) {
-                let path = cands
+                let mut paths_of: Vec<String> = Vec::new();
+                for c in cands
                     .iter()
-                    .find(|c| render::candidate_label(c, lang) == label)
-                    .and_then(|c| c.exe_path.as_deref())
-                    .map(|p| mask_text(p, profile.as_deref()))
-                    .unwrap_or_default();
+                    .filter(|c| render::candidate_label(c, lang) == label)
+                {
+                    if let Some(p) = c.exe_path.as_deref() {
+                        let masked = mask_text(p, profile.as_deref());
+                        if !paths_of.contains(&masked) {
+                            paths_of.push(masked);
+                        }
+                    }
+                }
+                let path = paths_of.join("\n   ");
                 let count = if n > 1 {
                     format!(" ×{n}")
                 } else {
@@ -826,7 +849,16 @@ impl App {
                 return;
             }
             state.update(|s| s.closed_and_continued = true);
+            // 答えるまでに新しいシャットダウンの問い合わせがあった、または時間がたちすぎたら、やり直さない
+            let stale = query_seq.load(Ordering::SeqCst) != seq_at_offer
+                || offered_at.elapsed() > CLOSE_ANSWER_LIMIT;
             match op {
+                Some(op) if stale => {
+                    info!(
+                        "閉じてから続行：確認から時間がたったか新しい問い合わせがあったので {op:?} はやり直さない"
+                    );
+                    target.balloon(lang.closed_title(), lang.closed_body_stale(), false);
+                }
                 Some(op) if !dry_run() => {
                     info!("閉じてから続行：{op:?} をやり直す");
                     // 進行中は 1 つだけなので、この印を下ろせるのはこの処理だけ
@@ -866,6 +898,8 @@ impl Handler for App {
 
     fn query_end_session(&mut self, hwnd: HWND, lparam: u32) -> bool {
         let start = Instant::now();
+        // 問い合わせごとの番号。期限を過ぎた判定スレッドや古い記録が、後の記録を上書きしないように使う
+        let seq = self.query_seq.fetch_add(1, Ordering::SeqCst) + 1;
         if !self.simulate && !self.icon_shown {
             return self.record_pass(lparam, Pass::NoTrayIcon, start);
         }
@@ -888,8 +922,6 @@ impl Handler for App {
         let state = self.state.clone();
         let simulate = self.simulate;
         let fault = if simulate { Fault::from_env() } else { None };
-        // 問い合わせごとの番号。期限を過ぎた判定スレッドが、後の記録を上書きしないように使う
-        let seq = self.query_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let current_seq = Arc::clone(&self.query_seq);
         let received_at = now_ms();
         let target = WindowRef::new(hwnd);
@@ -970,7 +1002,7 @@ impl Handler for App {
                     self.blocked = None;
                     return self.record_pass(lparam, Pass::TimedOut, start);
                 }
-                self.state.update_in_background(|s| {
+                self.state.update_in_background(&self.query_seq, seq, |s| {
                     if let Some(q) = s.query.as_mut() {
                         q.decision = QueryDecision::Block;
                     }
@@ -1045,7 +1077,10 @@ fn notify_config_error_once(
         return;
     }
     *last = Some(masked.to_string());
-    warn!("設定ファイルを読めない（読めるまで止めない）: {masked}");
+    warn!(
+        "設定ファイルを読めない（読めるまで止めない）: {}",
+        masked.replace(['\r', '\n'], " ")
+    );
     if simulate {
         return;
     }
@@ -1085,7 +1120,10 @@ pub fn run(lang: Lang, version: &'static str) -> Result<()> {
     if let Some(err) = &loaded.error {
         // エラー文には設定の行がそのまま入るので、ユーザー名を伏せてから出す
         let masked = mask_text(err, paths::user_profile().as_deref());
-        warn!("設定ファイルを読めない（読めるまで止めない）: {masked}");
+        warn!(
+            "設定ファイルを読めない（読めるまで止めない）: {}",
+            masked.replace(['\r', '\n'], " ")
+        );
         app.startup_notices.push((
             lang.config_error_title().into(),
             lang.config_error_body(&masked),
