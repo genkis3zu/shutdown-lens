@@ -94,13 +94,14 @@ pub fn mode_name(mode: Mode) -> &'static str {
 }
 
 /// 効いている設定を、既定値と比べながら 1 つずつ並べる。
-pub fn settings(config: &Config, none: &str) -> Vec<Setting> {
+/// include / ignore などのパスに入ったユーザー名は伏せる（`profile` は `%USERPROFILE%` の値）。
+pub fn settings(config: &Config, none: &str, profile: Option<&str>) -> Vec<Setting> {
     let d = Config::default();
     let list = |v: &[String]| {
         if v.is_empty() {
             none.to_string()
         } else {
-            v.join(", ")
+            mask_text(&v.join(", "), profile)
         }
     };
     vec![
@@ -219,7 +220,7 @@ fn sections(s: &Status, ctx: &Context<'_>) -> Vec<Section> {
             });
         }
     }
-    for st in settings(&s.config, l.none) {
+    for st in settings(&s.config, l.none, ctx.user_profile) {
         set.push(Row {
             label: st.key.to_string(),
             value: st.value,
@@ -423,10 +424,13 @@ pub fn query_resident(w: ResidentWindow<'_>, profile: Option<&str>) -> Resident 
     let Some(answer) = r.version(Duration::from_secs(2)) else {
         return Resident::NoAnswer { pid };
     };
-    let version = if answer == 0 {
-        None
-    } else {
-        instance::version_text(answer)
+    // 0 は答えない（0.3 以前）。印のない数は ShutdownLens の答えとはみなさない
+    let version = match answer {
+        0 => None,
+        n => match instance::version_text(n) {
+            Some(v) => Some(v),
+            None => return Resident::NoAnswer { pid },
+        },
     };
     let exe = pid
         .and_then(sys::process::exe_path)
@@ -567,11 +571,11 @@ mod tests {
     #[test]
     fn settings_mark_changed_values() {
         let mut c = Config::default();
-        assert!(settings(&c, "-").iter().all(|s| s.is_default));
+        assert!(settings(&c, "-", None).iter().all(|s| s.is_default));
         c.mode = Mode::Notify;
         c.detect.include = vec!["node.exe".into()];
         c.close.grace_seconds = 10;
-        let rows = settings(&c, "-");
+        let rows = settings(&c, "-", None);
         let changed: Vec<_> = rows
             .iter()
             .filter(|s| !s.is_default)
@@ -587,6 +591,31 @@ mod tests {
         );
         let ignore = rows.iter().find(|s| s.key == "detect.ignore").unwrap();
         assert_eq!(ignore.value, "-");
+    }
+
+    #[test]
+    fn settings_mask_user_names_in_paths() {
+        let mut c = Config::default();
+        c.detect.include = vec![r"C:\Users\taro\tools\server.exe".into()];
+        c.detect.ignore = vec![r"C:\Users\hanako\x\*".into()];
+        let rows = settings(&c, "-", Some(r"C:\Users\taro"));
+        let value = |k| rows.iter().find(|s| s.key == k).unwrap().value.clone();
+        assert_eq!(value("detect.include"), r"%USERPROFILE%\tools\server.exe");
+        assert_eq!(value("detect.ignore"), r"C:\Users\<user>\x\*");
+
+        // 表示（文字・HTML）にも本名が出ない
+        let tz = FixedOffset(0);
+        let mut s = status(Resident::NotRunning);
+        s.config = c;
+        let c = Context {
+            lang: Lang::Ja,
+            tz: &tz,
+            user_profile: Some(r"C:\Users\taro"),
+            version: "0.4.0",
+        };
+        for out in [text(&s, &c), html(&s, &c)] {
+            assert!(!out.contains("taro") && !out.contains("hanako"), "{out}");
+        }
     }
 
     #[test]

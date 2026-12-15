@@ -162,7 +162,7 @@ fn history_command(lang: Lang) -> Result<()> {
 
 fn doctor_command(lang: Lang) -> Result<()> {
     let env = DisplayEnv::new(lang, VERSION);
-    let title = tray::resident_window_title();
+    let title = tray::resident_window_title()?;
     let resident = status::query_resident(
         status::ResidentWindow {
             class: tray::RESIDENT_CLASS,

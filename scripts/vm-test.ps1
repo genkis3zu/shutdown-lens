@@ -4,7 +4,9 @@
 
 .DESCRIPTION
   このスクリプトはシャットダウンを起こさない。再起動やサインアウトは、表示される手順に従って
-  テストする人が自分で行う。VM 以外では動かない（-Force で外せるが、開発機では使わないこと）。
+  テストする人が自分で行う。prepare（設定や Run キーを書く）は VM 以外では動かない
+  （-Force で外せるが、開発機では使わないこと）。status は読むだけ。
+  verify は結果を results.log に追記し、FAIL があれば終了コード 1 を返す。
 
   prepare <case>  設定を書き、常駐とテスト用プロセス（sleeper.exe）を起動して、手順を表示する
   verify <case>   結果を確かめ、PASS / FAIL を表示して results.log に追記する
@@ -245,7 +247,11 @@ switch ($Action) {
                 Check 'ログに入れ替えの記録' ([bool]($lines | Where-Object { $_ -match '終了を頼んで入れ替える' }))
             }
         }
-        if ($script:failed) { Write-Host "FAIL があります。$logFile と state.json を確かめてください。" -ForegroundColor Red }
-        else { Write-Host 'すべて PASS' -ForegroundColor Green }
+        if ($script:failed) {
+            Write-Host "FAIL があります。$logFile と state.json を確かめてください。" -ForegroundColor Red
+            exit 1
+        }
+        Write-Host 'すべて PASS' -ForegroundColor Green
+        exit 0
     }
 }

@@ -64,6 +64,8 @@ pub enum Pass {
     TimedOut,
     Failed(String),
     Panicked,
+    /// 開発・確認用の別名の常駐（SHUTDOWN_LENS_INSTANCE。SPEC 4.8）
+    DevInstance,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

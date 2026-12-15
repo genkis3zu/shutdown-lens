@@ -159,6 +159,23 @@ pub fn exe_path(pid: u32) -> Option<String> {
     image_path(&open_limited(pid)?)
 }
 
+/// 自分と同じセッションで、自分と同じユーザーのプロセスか（入れ替えで終了を頼む相手の確認。SPEC 4.8）。
+pub fn same_user_and_session(pid: u32) -> bool {
+    let Some(own_session) = session_id(std::process::id()) else {
+        return false;
+    };
+    if session_id(pid) != Some(own_session) {
+        return false;
+    }
+    // SAFETY: GetCurrentProcess は閉じなくてよい疑似ハンドルを返す。
+    let Some(own) = token_user_sid(unsafe { GetCurrentProcess() }) else {
+        return false;
+    };
+    open_limited(pid)
+        .and_then(|h| token_user_sid(h.0))
+        .is_some_and(|sid| sid == own)
+}
+
 fn open_limited(pid: u32) -> Option<Owned> {
     // SAFETY: 読み取り専用の最小権限で開く。失敗は None。
     unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }

@@ -499,6 +499,7 @@ Data folder: %LOCALAPPDATA%\\ShutdownLens (no network access)
             (Lang::Ja, Pass::TimedOut) => "時間切れ".into(),
             (Lang::Ja, Pass::Failed(m)) => format!("エラー（{m}）"),
             (Lang::Ja, Pass::Panicked) => "判定処理の panic".into(),
+            (Lang::Ja, Pass::DevInstance) => "開発用の別名の常駐（SHUTDOWN_LENS_INSTANCE）".into(),
             (Lang::En, Pass::Critical) => "critical shutdown (ENDSESSION_CRITICAL)".into(),
             (Lang::En, Pass::Logoff) => "sign-out (ENDSESSION_LOGOFF)".into(),
             (Lang::En, Pass::CloseApp) => "close-app request (ENDSESSION_CLOSEAPP)".into(),
@@ -512,6 +513,7 @@ Data folder: %LOCALAPPDATA%\\ShutdownLens (no network access)
             (Lang::En, Pass::TimedOut) => "timed out".into(),
             (Lang::En, Pass::Failed(m)) => format!("error ({m})"),
             (Lang::En, Pass::Panicked) => "detection panicked".into(),
+            (Lang::En, Pass::DevInstance) => "development instance (SHUTDOWN_LENS_INSTANCE)".into(),
         }
     }
 
@@ -745,7 +747,8 @@ Data folder: %LOCALAPPDATA%\\ShutdownLens (no network access)
     }
 
     /// 古い常駐と入れ替わったときの通知。`old` は古い方の版（0.3 以前なら `None`）。
-    pub fn replaced(self, old: Option<&str>, new: &str) -> (String, String) {
+    /// `moved_autostart` は自動起動の登録をこの exe に移したか。
+    pub fn replaced(self, old: Option<&str>, new: &str, moved_autostart: bool) -> (String, String) {
         let title = match self {
             Lang::Ja => format!("ShutdownLens {new} に入れ替えました"),
             Lang::En => format!("Switched to ShutdownLens {new}"),
@@ -757,6 +760,13 @@ Data folder: %LOCALAPPDATA%\\ShutdownLens (no network access)
             (Lang::En, None) => {
                 "The running older version (0.3 or earlier) was closed.".to_string()
             }
+        };
+        let body = match (self, moved_autostart) {
+            (_, false) => body,
+            (Lang::Ja, true) => {
+                format!("{body}\nWindows の起動時に開始する exe も、これに切り替えました。")
+            }
+            (Lang::En, true) => format!("{body}\nStart with Windows now uses this exe."),
         };
         (title, body)
     }

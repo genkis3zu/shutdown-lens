@@ -36,115 +36,162 @@ const CLASS_RESIDENT: &str = "ShutdownLensGuard";
 const CLASS_SIMULATE: &str = "ShutdownLensSimulate";
 
 /// 同時に 1 つだけ動かすための mutex 名（同じログオンセッションの中で）と、常駐のウィンドウのタイトル。
-/// 開発・確認用に、環境変数 `SHUTDOWN_LENS_INSTANCE`（英数字と `-` だけ）で別の名前にできる
-/// （作者の PC で動いている常駐に触れずに、入れ替えを確かめるため）。
+/// 開発・確認用の別名（`paths::Instance::Dev`）では、どちらにも名前を付け足す（SPEC 4.8）。
 struct InstanceNames {
     mutex: String,
     title: String,
+    /// 開発・確認用の別名の常駐（Guard は止めず、自動起動にも触れない）
+    dev: bool,
 }
 
 impl InstanceNames {
-    fn from_env() -> Self {
-        let suffix = std::env::var("SHUTDOWN_LENS_INSTANCE").ok().filter(|s| {
-            !s.is_empty()
-                && s.len() <= 32
-                && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        });
-        match suffix {
-            Some(s) => Self {
-                mutex: format!("Local\\ShutdownLens.{s}"),
-                title: format!("ShutdownLens.{s}"),
-            },
-            None => Self {
+    /// `SHUTDOWN_LENS_INSTANCE` が使えない値なら `Err`（通常の常駐に戻さない）。
+    fn from_env() -> Result<Self> {
+        match paths::instance() {
+            paths::Instance::Default => Ok(Self {
                 mutex: "Local\\ShutdownLens".into(),
                 title: "ShutdownLens".into(),
-            },
+                dev: false,
+            }),
+            paths::Instance::Dev(s) => Ok(Self {
+                mutex: format!("Local\\ShutdownLens.{s}"),
+                title: format!("ShutdownLens.{s}"),
+                dev: true,
+            }),
+            paths::Instance::Invalid(s) => {
+                bail!("SHUTDOWN_LENS_INSTANCE={s:?} は使えない（英数字と - だけ、1〜32 文字）")
+            }
         }
     }
 }
 
 /// 動いている常駐のウィンドウを探すための名前（`doctor` 用）。
-pub fn resident_window_title() -> String {
-    InstanceNames::from_env().title
+pub fn resident_window_title() -> Result<String> {
+    Ok(InstanceNames::from_env()?.title)
 }
 
 pub const RESIDENT_CLASS: &str = CLASS_RESIDENT;
+
+/// 入れ替えで終了を頼んだ相手。
+struct Replaced {
+    pid: u32,
+    /// 版（0.3 以前なら `None`）
+    version: Option<String>,
+    exe: Option<String>,
+}
 
 /// 起動したときの、常駐の始め方。
 enum Start {
     /// ほかに動いていない
     Fresh(sys::single_instance::InstanceLock),
-    /// 古い常駐に終了してもらい、入れ替わった（古い方の版。0.3 以前なら `None`）
-    Replaced(sys::single_instance::InstanceLock, Option<String>),
+    /// 古い常駐に終了してもらい、入れ替わった
+    Replaced(sys::single_instance::InstanceLock, Replaced),
     /// 動いている方に任せて終了する
     Quit,
 }
 
+/// ウィンドウの持ち主が ShutdownLens の常駐か（同じセッション・同じユーザーで、exe の名前が同じ）。
+/// 名前の同じ別のアプリに終了を頼まないため。
+fn is_resident_process(pid: u32) -> bool {
+    if !sys::process::same_user_and_session(pid) {
+        return false;
+    }
+    let file_name = |p: &str| {
+        std::path::Path::new(p)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+    };
+    let ours = std::env::current_exe()
+        .ok()
+        .and_then(|p| file_name(&p.display().to_string()));
+    sys::process::exe_path(pid)
+        .and_then(|p| file_name(&p))
+        .is_some_and(|n| n == "shutdown-lens.exe" || Some(&n) == ours.as_ref())
+}
+
 /// すでに常駐が動いていれば、版を比べて入れ替えるか譲る（SPEC 4.8）。
+/// 待っている間に別の版が入れ替わったら、その相手とも比べ直す。全体で最大 15 秒。
 fn start_instance(names: &InstanceNames, ours: u32) -> Start {
     let acquire = || sys::single_instance::acquire(&names.mutex);
     if let Some(l) = acquire() {
         return Start::Fresh(l);
     }
-    // 向こうが起動の途中ならウィンドウがまだないので、少し待って探す
-    let deadline = Instant::now() + FIND_RESIDENT_WAIT;
-    let resident = loop {
-        if let Some(r) = sys::instance::find(CLASS_RESIDENT, &names.title) {
-            break Some(r);
-        }
+    let started = Instant::now();
+    let find_deadline = started + FIND_RESIDENT_WAIT;
+    let deadline = started + FIND_RESIDENT_WAIT + QUERY_VERSION_TIMEOUT + REPLACE_WAIT;
+    let mut asked: Option<Replaced> = None;
+    loop {
         if let Some(l) = acquire() {
-            return Start::Fresh(l);
+            return match asked {
+                Some(r) => Start::Replaced(l, r),
+                None => Start::Fresh(l),
+            };
         }
-        if Instant::now() >= deadline {
-            break None;
+        let now = Instant::now();
+        if now >= deadline {
+            warn!("常駐が入れ替わらないまま時間切れなので終了");
+            return Start::Quit;
         }
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    let Some(resident) = resident else {
-        info!("常駐が動いているが、そのウィンドウが見つからないので終了");
-        return Start::Quit;
-    };
-    let answer = resident.version(QUERY_VERSION_TIMEOUT);
-    let their = answer.and_then(instance::version_text);
-    match instance::decide(answer, ours) {
-        Takeover::GiveUp => {
-            info!("動いている常駐が版の問い合わせに答えないので終了（答え: {answer:?}）");
-            Start::Quit
-        }
-        Takeover::Defer => {
-            info!(
-                "同じか新しい版（{}）が動いているので終了",
-                their.as_deref().unwrap_or("?")
-            );
-            if !resident.tell_another_started(ours) {
-                warn!("動いている常駐に知らせられない");
-            }
-            Start::Quit
-        }
-        Takeover::Replace => {
-            info!(
-                "古い版（{}）が動いているので、終了を頼んで入れ替える",
-                their.as_deref().unwrap_or("0.3 以前")
-            );
-            if !resident.request_exit() {
-                warn!("古い常駐に終了を頼めないので終了");
-                return Start::Quit;
-            }
-            let deadline = Instant::now() + REPLACE_WAIT;
-            loop {
-                if let Some(l) = acquire() {
-                    return Start::Replaced(l, their);
-                }
-                if Instant::now() >= deadline {
-                    warn!(
-                        "古い常駐が {} 秒たっても終わらないので終了",
-                        REPLACE_WAIT.as_secs()
-                    );
+        let found = sys::instance::find(CLASS_RESIDENT, &names.title);
+        let (resident, pid) = match found.map(|r| (r, r.pid())) {
+            // 向こうが起動の途中ならウィンドウがまだない。終了を頼んだ後なら、終わるのを待つ
+            None | Some((_, None)) => {
+                if asked.is_none() && now >= find_deadline {
+                    info!("常駐が動いているが、そのウィンドウが見つからないので終了");
                     return Start::Quit;
                 }
                 std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            Some((r, Some(pid))) => (r, pid),
+        };
+        // 終了を頼んだ相手がまだ動いている
+        if asked.as_ref().is_some_and(|a| a.pid == pid) {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        if !is_resident_process(pid) {
+            info!(
+                "同じ名前のウィンドウの持ち主（pid {pid}）が ShutdownLens の常駐ではないので終了"
+            );
+            return Start::Quit;
+        }
+        let answer = resident.version(QUERY_VERSION_TIMEOUT);
+        let their = answer.and_then(instance::version_text);
+        match instance::decide(answer, ours) {
+            Takeover::GiveUp => {
+                info!("動いている常駐が版の問い合わせに答えないので終了（答え: {answer:?}）");
+                return Start::Quit;
+            }
+            Takeover::Defer => {
+                info!(
+                    "同じか新しい版（{}）が動いているので終了",
+                    their.as_deref().unwrap_or("?")
+                );
+                if !resident.tell_another_started(ours) {
+                    warn!("動いている常駐に知らせられない");
+                }
+                return Start::Quit;
+            }
+            Takeover::Replace => {
+                info!(
+                    "古い版（{}、pid {pid}）が動いているので、終了を頼んで入れ替える",
+                    their.as_deref().unwrap_or("0.3 以前")
+                );
+                let exe = sys::process::exe_path(pid);
+                // 問い合わせの間にウィンドウが別のものに替わっていないか、送る直前に確かめる
+                if resident.pid() != Some(pid) || !resident.request_exit() {
+                    warn!("古い常駐に終了を頼めないので終了");
+                    return Start::Quit;
+                }
+                asked = Some(Replaced {
+                    pid,
+                    version: their,
+                    exe,
+                });
             }
         }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 /// 起動したときに、動いている常駐のウィンドウを探す時間（向こうが起動の途中のとき）
@@ -410,6 +457,10 @@ struct App {
     /// 自動起動の読み書きを 1 つずつ行うための鍵
     autostart_lock: Arc<Mutex<()>>,
     balloon: BalloonTarget,
+    /// 開発・確認用の別名の常駐（SPEC 4.8。Guard は止めず、自動起動にも触れない）
+    dev_instance: bool,
+    /// 常駐を始めた時刻（Unix ミリ秒。「状態と設定」用。状態ファイルの鍵は書き込み中に持たれるので、UI スレッドでは読まない）
+    started_at: i64,
 }
 
 /// 「今チェック」の結果（実行の番号と、候補またはエラー）
@@ -447,6 +498,8 @@ impl App {
             autostart_on: Arc::default(),
             autostart_lock: Arc::default(),
             balloon: BalloonTarget::None,
+            started_at: 0,
+            dev_instance: false,
         }
     }
 
@@ -517,7 +570,7 @@ impl App {
         let (lang, version) = (self.lang, self.version);
         let resident = status::Resident::This {
             pid: std::process::id(),
-            started_at: Some(lock(&self.state.state).started_at).filter(|t| *t > 0),
+            started_at: Some(self.started_at).filter(|t| *t > 0),
         };
         let known = status::Known {
             proposals: Some(lock(&self.proposals).len()),
@@ -831,10 +884,11 @@ impl App {
         items.push(MenuItem {
             id: ID_AUTOSTART,
             text: lang.menu_autostart(),
-            kind: if autostart_on {
-                MenuKind::Checked
-            } else {
-                MenuKind::Normal
+            // 開発用の別名の常駐は自動起動に触れない
+            kind: match (self.dev_instance, autostart_on) {
+                (true, _) => MenuKind::Disabled,
+                (false, true) => MenuKind::Checked,
+                (false, false) => MenuKind::Normal,
             },
         });
         items.push(sep());
@@ -1051,13 +1105,19 @@ impl Handler for App {
         } else if let Some((title, body)) = self.startup_notices.first() {
             window::tray_balloon(hwnd, title, body, false);
         }
-        self.ask_autostart_once();
+        if !self.dev_instance {
+            self.ask_autostart_once();
+        }
     }
 
     fn query_end_session(&mut self, hwnd: HWND, lparam: u32) -> bool {
         let start = Instant::now();
         // 問い合わせごとの番号。期限を過ぎた判定スレッドや古い記録が、後の記録を上書きしないように使う
         let seq = self.query_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        // 開発用の別名の常駐は止めない（通常の常駐と二重に止めたり、聞いたりしないように）
+        if self.dev_instance {
+            return self.record_pass(lparam, Pass::DevInstance, start);
+        }
         if !self.simulate && !self.icon_shown {
             return self.record_pass(lparam, Pass::NoTrayIcon, start);
         }
@@ -1285,21 +1345,57 @@ fn autostart_enabled(cmd: &str) -> bool {
     sys::autostart::get().is_some_and(|v| status::same_command(&v, cmd))
 }
 
+/// 入れ替えた古い常駐の exe（`old_exe`）が自動起動に登録されていたら、この exe に登録し直す。
+/// 移したら true。
+fn move_autostart_from(old_exe: Option<&str>) -> bool {
+    let (Some(old), Some(ours)) = (old_exe, autostart_command()) else {
+        return false;
+    };
+    let Some(registered) = sys::autostart::get() else {
+        return false;
+    };
+    if !status::same_command(&registered, &format!("\"{old}\""))
+        || status::same_command(&registered, &ours)
+    {
+        return false;
+    }
+    match sys::autostart::set(&ours) {
+        Ok(()) => {
+            info!("自動起動の登録を、入れ替えた古い exe からこの exe に移した");
+            true
+        }
+        Err(e) => {
+            warn!("自動起動の登録を移せない: {e}");
+            false
+        }
+    }
+}
+
 /// 常駐する。メニューの「終了」か、シャットダウンまで戻らない。
 pub fn run(lang: Lang, version: &'static str) -> Result<()> {
-    let names = InstanceNames::from_env();
+    let names = InstanceNames::from_env()?;
     let ours = instance::version_code(version).unwrap_or(0);
     let (_lock, replaced) = match start_instance(&names, ours) {
         Start::Fresh(l) => (l, None),
         Start::Replaced(l, old) => (l, Some(old)),
         Start::Quit => return Ok(()),
     };
-    info!("常駐を始める（{version}）");
+    info!(
+        "常駐を始める（{version}{}）",
+        if names.dev {
+            "、開発用の別名"
+        } else {
+            ""
+        }
+    );
     let env = DisplayEnv::new(lang, version);
     let mut app = App::new(lang, version, false);
+    app.dev_instance = names.dev;
     if let Some(old) = replaced {
+        // 古い常駐の exe が自動起動に登録されていたら、この exe に移す（次のログオンで古い版に戻らないように）
+        let moved = !names.dev && move_autostart_from(old.exe.as_deref());
         app.startup_notices
-            .push(lang.replaced(old.as_deref(), version));
+            .push(lang.replaced(old.version.as_deref(), version, moved));
     }
 
     // ウィンドウを作る前に読む（このときはまだシャットダウンの問い合わせは来ない）
@@ -1388,10 +1484,11 @@ pub fn run(lang: Lang, version: &'static str) -> Result<()> {
     );
 
     // 今回の状態ファイルを始める
+    app.started_at = now_ms();
     app.state = StateFile {
         path: state_path,
         state: Arc::new(Mutex::new(GuardState {
-            started_at: now_ms(),
+            started_at: app.started_at,
             ..Default::default()
         })),
     };

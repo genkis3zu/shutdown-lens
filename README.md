@@ -42,7 +42,7 @@ English summary is [at the bottom](#english).
 2. 設定ファイルの `include` に書いたもの
 3. 学習リストで「見張る」と答えたもの（繰り返しシャットダウンを遅らせている exe を、トレイのメニューから 1 件ずつ聞きます）
 
-インタープリターでも記録のないもの（Stream Deck のプラグインなど）は止めずに、「今チェック」で一覧に出すだけです。次の場合は止めません：止めてはいけないシャットダウン（`ENDSESSION_CRITICAL`）、サインアウト、インストーラーからの「アプリを閉じて」という要求、Windows Update による再起動、一時停止中、設定で `mode = "notify"` か `"off"` のとき。
+インタープリターでも記録のないもの（Stream Deck のプラグインなど）は止めずに、「今チェック」で一覧に出すだけです。次の場合は止めません：止めてはいけないシャットダウン（`ENDSESSION_CRITICAL`）、サインアウト、インストーラーからの「アプリを閉じて」という要求、Windows Update による再起動（設定で `block_on_update_restart = true` にしたときは止めます）、一時停止中、設定で `mode = "notify"` か `"off"` のとき。
 
 止めた後に「キャンセル」すると、**閉じてから続行**するかを聞きます。「はい」で対象のプロセスを閉じ（ウィンドウがあれば先に閉じるよう頼み、残っていれば強制終了）、元の操作（再起動・シャットダウン）をやり直します。
 
@@ -93,7 +93,7 @@ Get-FileHash shutdown-lens-0.4.0-x64.zip -Algorithm SHA256   # リリースの S
 gh attestation verify shutdown-lens-0.4.0-x64.zip --repo genkis3zu/shutdown-lens   # GitHub Actions がこのリポジトリのソースからビルドしたことを確かめる
 ```
 
-**版を上げる**：新しい exe を起動すると、動いている古い版は終了し、新しい版に入れ替わります（トレイ通知で知らせます）。同じ場所の exe を上書きするときは、先にトレイから「終了」してください（動いている exe は上書きできません）。今動いている版は、トレイアイコンにマウスを載せる、メニューの先頭の行、「状態と設定」、`shutdown-lens doctor` のどれでも分かります。
+**版を上げる**：新しい exe を起動すると、動いている古い版は終了し、新しい版に入れ替わります（トレイ通知で知らせます）。古い exe が Windows の起動時に開始するよう登録されていたら、その登録も新しい exe に移します。同じ場所の exe を上書きするときは、先にトレイから「終了」してください（動いている exe は上書きできません）。今動いている版は、トレイアイコンにマウスを載せる、メニューの先頭の行、「状態と設定」、`shutdown-lens doctor` のどれでも分かります。
 
 winget での配布は準備中です（v1.0 で申請する予定）。
 
@@ -185,7 +185,7 @@ ShutdownLens is a small Windows tray app for shutdowns and restarts that get stu
 
 - **After a stuck shutdown**, it reads the Windows event log at the next start and reports how the last shutdown ended (normal, slow, stuck, or a crash without a shutdown) and which processes delayed it (winsrvext 100), with services that did not stop and apps that stopped responding. Problems are announced with a tray notification that opens an HTML report. User names in paths are replaced with `%USERPROFILE%`.
 - **Before a shutdown**, it holds the shutdown with a reason on the standard Windows screen when one of these is still running: a windowless interpreter (`python.exe`, `node.exe`, `uv.exe`, `java.exe`, …) that delayed a shutdown in the last 30 days, anything in the `include` list of the settings, or an exe you approved from the tray's suggestions. You can cancel and go back, or shut down anyway. After you cancel, it offers to close those processes and redo the restart or shutdown.
-- It never holds a critical shutdown, a sign-out, an installer's request to close apps, a Windows Update restart, or a shutdown while paused or with `mode = "notify"` / `"off"`.
+- It never holds a critical shutdown, a sign-out, an installer's request to close apps, or a shutdown while paused or with `mode = "notify"` / `"off"`. By default it does not hold a Windows Update restart either (set `block_on_update_restart = true` to hold it).
 
 ### Promises
 
@@ -195,7 +195,7 @@ No administrator rights, no network connections, no telemetry, no driver or serv
 
 1. Download `shutdown-lens-<version>-x64.zip` from [Releases](https://github.com/genkis3zu/shutdown-lens/releases), extract it anywhere (for example `%LOCALAPPDATA%\Programs\ShutdownLens`) and run `shutdown-lens.exe`. The first time, it asks whether to start with Windows.
 2. The exe is not signed yet, so SmartScreen ("Windows protected your PC" → More info → Run anyway) or antivirus software may stop it. Check the download with `Get-FileHash` against `SHA256SUMS.txt`, or with `gh attestation verify <zip> --repo genkis3zu/shutdown-lens` (proves GitHub Actions built it from this repository).
-3. To upgrade, start the new exe: the running older version exits and the new one takes over (a tray notification says so). To overwrite the exe in place, exit it from the tray first.
+3. To upgrade, start the new exe: the running older version exits and the new one takes over (a tray notification says so). If the old exe was set to start with Windows, that setting moves to the new exe. To overwrite the exe in place, exit it from the tray first.
 
 To see which version is running: hover over the tray icon, look at the first line of the tray menu, open **Status and settings** from the menu, or run `shutdown-lens doctor`. The status page lists the running version and exe location, when it started, each setting in effect (default or changed), pause, start-with-Windows, and the learned list.
 
