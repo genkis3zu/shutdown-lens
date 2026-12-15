@@ -88,6 +88,7 @@ pub fn snapshot(
             {
                 info.exe_path = image_path(&h);
                 info.command_line = command_line(&h);
+                info.created = super::power::creation_time(h.0);
             }
         }
         info.exe_name = exe_name;

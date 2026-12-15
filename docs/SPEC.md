@@ -262,15 +262,15 @@ src/
   render.rs        レポート → 通知文・テキスト・HTML（純粋関数）
   eventlog.rs      EvtQuery で System/Application ログを読む
   time.rs          UTC の時刻と暦の計算（純粋関数）
-  history.rs       history.jsonl / state.json（v0.3）
+  history.rs       state.json・history.jsonl・learned.json・pause.json の読み書き、止まった段階の推定
   tray.rs          常駐：トレイアイコン、メニュー、Guard、起動時の通知、自動起動、--simulate
   icon.rs          アイコンの絵（純粋関数。build.rs も exe のアイコンを作るのに使う）
   reports.rs       判定して HTML を保存する（CLI と常駐で共通）
-  config.rs        設定の読み書き（v0.3）
+  config.rs        設定（config.toml）の読み込みと、include / ignore の glob
   i18n.rs          文言
   paths.rs         データの置き場所
   logging.rs       ログ（1MB × 3 世代）
-  sys/             unsafe な Win32 呼び出しはすべてここに閉じ込める（常駐ウィンドウは sys/window.rs、プロセス一覧は sys/process.rs）
+  sys/             unsafe な Win32 呼び出しはすべてここに閉じ込める（常駐ウィンドウは sys/window.rs、プロセス一覧は sys/process.rs、閉じてから続行は sys/power.rs）
 ```
 
 ## 7. テスト方針

@@ -8,6 +8,27 @@ pub enum Lang {
     En,
 }
 
+/// `doctor` の項目名。
+pub struct DoctorLabels {
+    pub version: &'static str,
+    pub os: &'static str,
+    pub lang: &'static str,
+    pub data: &'static str,
+    pub config: &'static str,
+    pub config_ok: &'static str,
+    pub config_missing: &'static str,
+    pub eventlog: &'static str,
+    pub eventlog_ok: &'static str,
+    pub autostart: &'static str,
+    pub on: &'static str,
+    pub off: &'static str,
+    pub fast_startup: &'static str,
+    pub unknown: &'static str,
+    pub pause: &'static str,
+    pub learned: &'static str,
+    pub mode: &'static str,
+}
+
 /// 決まった文言。
 pub struct Texts {
     pub report_title: &'static str,
@@ -284,6 +305,8 @@ Windows のシャットダウン・再起動が止まりそうなときに名前
   shutdown-lens check           今シャットダウンしたら止めるプロセスを一覧にします
   shutdown-lens --simulate      シャットダウンの問い合わせを自分に送り、止めるかを確かめます
       --critical / --logoff     問い合わせの種類を変える
+  shutdown-lens history         シャットダウンの履歴を表示します
+  shutdown-lens doctor          動作環境を診断します
   shutdown-lens --uninstall     Windows の起動時の自動開始を解除します
   shutdown-lens --help          この説明
   shutdown-lens --version       版を表示
@@ -303,6 +326,8 @@ Usage:
   shutdown-lens check           Lists the processes that would hold a shutdown now
   shutdown-lens --simulate      Sends a shutdown query to itself and shows whether it would hold
       --critical / --logoff     Change the kind of query
+  shutdown-lens history         Shows the shutdown history
+  shutdown-lens doctor          Checks the environment
   shutdown-lens --uninstall     Removes ShutdownLens from Windows startup
   shutdown-lens --help          Show this help
   shutdown-lens --version       Show the version
@@ -439,6 +464,10 @@ Data folder: %LOCALAPPDATA%\\ShutdownLens (no network access)
             (Lang::Ja, Pass::Logoff) => "サインアウト（ENDSESSION_LOGOFF）".into(),
             (Lang::Ja, Pass::CloseApp) => "アプリを閉じる要求（ENDSESSION_CLOSEAPP）".into(),
             (Lang::Ja, Pass::NoTrayIcon) => "トレイアイコンを出せていない".into(),
+            (Lang::Ja, Pass::Paused) => "一時停止中".into(),
+            (Lang::Ja, Pass::Resumed) => "閉じてから続行のやり直し".into(),
+            (Lang::Ja, Pass::ModeOff) => "設定で無効（mode = off）".into(),
+            (Lang::Ja, Pass::ModeNotify) => "設定で記録だけ（mode = notify）".into(),
             (Lang::Ja, Pass::WindowsUpdate) => "Windows Update による再起動".into(),
             (Lang::Ja, Pass::NothingToBlock) => "止める対象なし".into(),
             (Lang::Ja, Pass::TimedOut) => "時間切れ".into(),
@@ -448,6 +477,10 @@ Data folder: %LOCALAPPDATA%\\ShutdownLens (no network access)
             (Lang::En, Pass::Logoff) => "sign-out (ENDSESSION_LOGOFF)".into(),
             (Lang::En, Pass::CloseApp) => "close-app request (ENDSESSION_CLOSEAPP)".into(),
             (Lang::En, Pass::NoTrayIcon) => "the tray icon is not shown".into(),
+            (Lang::En, Pass::Paused) => "paused".into(),
+            (Lang::En, Pass::Resumed) => "continuing after closing processes".into(),
+            (Lang::En, Pass::ModeOff) => "disabled in settings (mode = off)".into(),
+            (Lang::En, Pass::ModeNotify) => "record only in settings (mode = notify)".into(),
             (Lang::En, Pass::WindowsUpdate) => "restart by Windows Update".into(),
             (Lang::En, Pass::NothingToBlock) => "nothing to hold".into(),
             (Lang::En, Pass::TimedOut) => "timed out".into(),
@@ -547,6 +580,344 @@ Data folder: %LOCALAPPDATA%\\ShutdownLens (no network access)
             Lang::En => {
                 "Start ShutdownLens automatically when Windows starts?\n\nIt then warns you before a shutdown gets stuck and reports what happened at the next start. You can change this any time from the tray menu."
             }
+        }
+    }
+
+    // ---- v0.3 ----
+
+    /// 候補になった理由の短い札。
+    pub fn why_tag(self, why: crate::detect::Why) -> &'static str {
+        use crate::detect::Why;
+        match (self, why) {
+            (Lang::Ja, Why::Include) => "設定で指定",
+            (Lang::Ja, Why::Learned) => "学習リスト",
+            (Lang::Ja, Why::Record) => "記録あり",
+            (Lang::Ja, Why::Child) => "止める対象の子",
+            (Lang::Ja, Why::Heuristic) => "記録なし",
+            (Lang::En, Why::Include) => "in settings",
+            (Lang::En, Why::Learned) => "learned",
+            (Lang::En, Why::Record) => "has a record",
+            (Lang::En, Why::Child) => "child of a held process",
+            (Lang::En, Why::Heuristic) => "no record",
+        }
+    }
+
+    pub fn stage_label(self) -> &'static str {
+        match self {
+            Lang::Ja => "止まった段階（推定）",
+            Lang::En => "Where it stopped (estimate)",
+        }
+    }
+
+    pub fn stage(self, stage: crate::history::Stage) -> &'static str {
+        use crate::history::Stage;
+        match (self, stage) {
+            (Lang::Ja, Stage::BeforeQuery) => {
+                "アプリに終了の問い合わせが届く前（シャットダウンの開始直後）"
+            }
+            (Lang::Ja, Stage::ClosingApps) => "アプリを閉じる段階",
+            (Lang::Ja, Stage::StoppingSystem) => "アプリを閉じた後の、サービスやシステムの停止段階",
+            (Lang::En, Stage::BeforeQuery) => {
+                "before applications were asked to close (right after the shutdown started)"
+            }
+            (Lang::En, Stage::ClosingApps) => "while closing applications",
+            (Lang::En, Stage::StoppingSystem) => {
+                "after applications closed, while stopping services and the system"
+            }
+        }
+    }
+
+    pub fn section_guard(self) -> &'static str {
+        match self {
+            Lang::Ja => "ShutdownLens の記録",
+            Lang::En => "What ShutdownLens recorded",
+        }
+    }
+
+    pub fn guard_note(self, decision: crate::history::QueryDecision, closed: bool) -> &'static str {
+        use crate::history::QueryDecision;
+        match (self, decision, closed) {
+            (Lang::Ja, _, true) => "シャットダウンを止め、次のプロセスを閉じてから続行しました",
+            (Lang::Ja, QueryDecision::Block, false) => {
+                "シャットダウンの直前に、次のプロセスがあったので止めました"
+            }
+            (Lang::Ja, QueryDecision::Notify, false) => {
+                "シャットダウンの直前に、次のプロセスが動いていました（設定で記録だけ）"
+            }
+            (Lang::Ja, _, false) => "シャットダウンの直前に、次のプロセスが動いていました",
+            (Lang::En, _, true) => {
+                "Shutdown was held, and these processes were closed before continuing"
+            }
+            (Lang::En, QueryDecision::Block, false) => {
+                "Shutdown was held because these processes were running"
+            }
+            (Lang::En, QueryDecision::Notify, false) => {
+                "These processes were running when the shutdown started (record-only setting)"
+            }
+            (Lang::En, _, false) => "These processes were running when the shutdown started",
+        }
+    }
+
+    pub fn menu_history(self) -> &'static str {
+        match self {
+            Lang::Ja => "履歴を開く",
+            Lang::En => "Open the history",
+        }
+    }
+
+    pub fn menu_proposals(self, n: usize) -> String {
+        match self {
+            Lang::Ja => format!("見張りの候補（{n} 件）…"),
+            Lang::En => format!("Suggested processes to watch ({n})…"),
+        }
+    }
+
+    pub fn menu_settings(self) -> &'static str {
+        match self {
+            Lang::Ja => "設定ファイルを開く",
+            Lang::En => "Open the settings file",
+        }
+    }
+
+    pub fn menu_pause_once(self) -> &'static str {
+        match self {
+            Lang::Ja => "一時停止：次の 1 回だけ",
+            Lang::En => "Pause: next shutdown only",
+        }
+    }
+
+    pub fn menu_pause_today(self) -> &'static str {
+        match self {
+            Lang::Ja => "一時停止：今日だけ",
+            Lang::En => "Pause: for today",
+        }
+    }
+
+    pub fn menu_resume(self) -> &'static str {
+        match self {
+            Lang::Ja => "一時停止をやめる",
+            Lang::En => "Resume",
+        }
+    }
+
+    pub fn status_paused(self, version: &str) -> String {
+        match self {
+            Lang::Ja => format!("ShutdownLens {version} — 一時停止中"),
+            Lang::En => format!("ShutdownLens {version} — paused"),
+        }
+    }
+
+    pub fn status_mode(self, version: &str, mode: crate::config::Mode, watched: usize) -> String {
+        use crate::config::Mode;
+        match (self, mode) {
+            (_, Mode::Ask) => self.menu_status(version, watched),
+            (Lang::Ja, Mode::Notify) => {
+                format!("ShutdownLens {version} — 記録だけ（mode = notify）")
+            }
+            (Lang::Ja, Mode::Off) => format!("ShutdownLens {version} — 止めない（mode = off）"),
+            (Lang::En, Mode::Notify) => {
+                format!("ShutdownLens {version} — record only (mode = notify)")
+            }
+            (Lang::En, Mode::Off) => format!("ShutdownLens {version} — off (mode = off)"),
+        }
+    }
+
+    pub fn tray_tip_paused(self) -> &'static str {
+        match self {
+            Lang::Ja => "ShutdownLens — 一時停止中",
+            Lang::En => "ShutdownLens — paused",
+        }
+    }
+
+    pub fn config_error_title(self) -> &'static str {
+        match self {
+            Lang::Ja => "設定ファイルを読めませんでした",
+            Lang::En => "Could not read the settings file",
+        }
+    }
+
+    pub fn config_error_body(self, detail: &str) -> String {
+        match self {
+            Lang::Ja => format!("既定の設定で動いています。\n{detail}"),
+            Lang::En => format!("Using the default settings.\n{detail}"),
+        }
+    }
+
+    pub fn proposals_title(self) -> &'static str {
+        match self {
+            Lang::Ja => "見張りの候補があります",
+            Lang::En => "Suggested processes to watch",
+        }
+    }
+
+    pub fn proposals_body(self, n: usize) -> String {
+        match self {
+            Lang::Ja => format!(
+                "繰り返しシャットダウンを遅らせているプロセスが {n} 件あります。トレイのメニューから見張りに加えられます。"
+            ),
+            Lang::En => format!(
+                "{n} processes keep delaying shutdown. You can watch them from the tray menu."
+            ),
+        }
+    }
+
+    pub fn proposal_question(self, name: &str, path: &str, count: u32) -> String {
+        match self {
+            Lang::Ja => format!(
+                "{name} は、過去 30 日に {count} 回シャットダウンを遅らせています。\n{path}\n\nこれが動いているときは、シャットダウンを止めて知らせますか？\n（いいえを選ぶと、今後は聞きません）"
+            ),
+            Lang::En => format!(
+                "{name} delayed shutdown {count} times in the last 30 days.\n{path}\n\nHold the shutdown and tell you when it is running?\n(If you choose No, you will not be asked again.)"
+            ),
+        }
+    }
+
+    pub fn close_question(self, names: &str, kind: Option<&str>) -> String {
+        match (self, kind) {
+            (Lang::Ja, Some(k)) => format!(
+                "シャットダウンを止めました。\n\n{names}\n\nこれらを閉じてから、{k}しますか？"
+            ),
+            (Lang::Ja, None) => format!(
+                "シャットダウンを止めました。\n\n{names}\n\nこれらを閉じますか？（シャットダウンはやり直しません）"
+            ),
+            (Lang::En, Some(k)) => {
+                format!("Shutdown was held.\n\n{names}\n\nClose these, then {k}?")
+            }
+            (Lang::En, None) => format!(
+                "Shutdown was held.\n\n{names}\n\nClose these? (The shutdown will not be restarted.)"
+            ),
+        }
+    }
+
+    pub fn close_failed_title(self) -> &'static str {
+        match self {
+            Lang::Ja => "閉じられないプロセスがありました",
+            Lang::En => "Some processes could not be closed",
+        }
+    }
+
+    pub fn close_failed_body(self, names: &str) -> String {
+        match self {
+            Lang::Ja => {
+                format!("{names}\nシャットダウンはやり直していません。手で閉じてください。")
+            }
+            Lang::En => {
+                format!("{names}\nThe shutdown was not restarted. Please close them yourself.")
+            }
+        }
+    }
+
+    pub fn closed_title(self) -> &'static str {
+        match self {
+            Lang::Ja => "閉じました",
+            Lang::En => "Closed",
+        }
+    }
+
+    pub fn closed_body(self, dry_run: bool) -> &'static str {
+        match (self, dry_run) {
+            (Lang::Ja, true) => {
+                "SHUTDOWN_LENS_DRY_RUN のため、シャットダウンはやり直していません。"
+            }
+            (Lang::Ja, false) => "シャットダウンはやり直していません。",
+            (Lang::En, true) => "SHUTDOWN_LENS_DRY_RUN is set, so the shutdown was not restarted.",
+            (Lang::En, false) => "The shutdown was not restarted.",
+        }
+    }
+
+    pub fn history_title(self) -> &'static str {
+        match self {
+            Lang::Ja => "シャットダウンの履歴",
+            Lang::En => "Shutdown history",
+        }
+    }
+
+    pub fn history_empty(self) -> &'static str {
+        match self {
+            Lang::Ja => {
+                "履歴はまだありません（ShutdownLens を常駐させていると、起動のたびに 1 件ずつ増えます）"
+            }
+            Lang::En => "No history yet (an entry is added at each start while ShutdownLens runs)",
+        }
+    }
+
+    /// 履歴の表の見出し（日時、結果、所要、遅らせたプロセス、ShutdownLens）
+    pub fn history_columns(self) -> [&'static str; 5] {
+        match self {
+            Lang::Ja => ["日時", "結果", "所要", "遅らせたプロセス", "ShutdownLens"],
+            Lang::En => ["Date", "Result", "Took", "Delayed by", "ShutdownLens"],
+        }
+    }
+
+    pub fn outcome_word(self, word: &str) -> &'static str {
+        match (self, word) {
+            (Lang::Ja, "normal") => "正常",
+            (Lang::Ja, "slow") => "遅い",
+            (Lang::Ja, "stuck") => "止まった",
+            (Lang::Ja, "crashed") => "操作なしで落ちた",
+            (Lang::Ja, _) => "不明",
+            (Lang::En, "normal") => "normal",
+            (Lang::En, "slow") => "slow",
+            (Lang::En, "stuck") => "stuck",
+            (Lang::En, "crashed") => "lost power",
+            (Lang::En, _) => "unknown",
+        }
+    }
+
+    pub fn guard_word(self, decision: crate::history::QueryDecision, closed: bool) -> &'static str {
+        use crate::history::QueryDecision;
+        match (self, decision, closed) {
+            (Lang::Ja, _, true) => "止めて閉じた",
+            (Lang::Ja, QueryDecision::Block, _) => "止めた",
+            (Lang::Ja, QueryDecision::Notify, _) => "記録だけ",
+            (Lang::Ja, _, _) => "素通し",
+            (Lang::En, _, true) => "held, closed",
+            (Lang::En, QueryDecision::Block, _) => "held",
+            (Lang::En, QueryDecision::Notify, _) => "recorded",
+            (Lang::En, _, _) => "allowed",
+        }
+    }
+
+    pub fn doctor_labels(self) -> DoctorLabels {
+        match self {
+            Lang::Ja => DoctorLabels {
+                version: "版",
+                os: "Windows",
+                lang: "表示言語",
+                data: "データの場所",
+                config: "設定ファイル",
+                config_ok: "読めた",
+                config_missing: "なし（既定値で動作）",
+                eventlog: "System ログ",
+                eventlog_ok: "読めた",
+                autostart: "自動起動",
+                on: "あり",
+                off: "なし",
+                fast_startup: "高速スタートアップ",
+                unknown: "不明",
+                pause: "一時停止",
+                learned: "学習リスト",
+                mode: "モード",
+            },
+            Lang::En => DoctorLabels {
+                version: "Version",
+                os: "Windows",
+                lang: "Display language",
+                data: "Data folder",
+                config: "Settings file",
+                config_ok: "read",
+                config_missing: "none (using defaults)",
+                eventlog: "System log",
+                eventlog_ok: "readable",
+                autostart: "Start with Windows",
+                on: "on",
+                off: "off",
+                fast_startup: "Fast startup",
+                unknown: "unknown",
+                pause: "Pause",
+                learned: "Learned list",
+                mode: "Mode",
+            },
         }
     }
 

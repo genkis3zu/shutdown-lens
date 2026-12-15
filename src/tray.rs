@@ -1,25 +1,33 @@
-//! 常駐：トレイアイコン、Guard、起動時の通知、自動起動（SPEC 4.1・4.2・4.6）。
+//! 常駐：トレイアイコン、Guard、起動時の通知、自動起動、一時停止、学習リスト、
+//! 閉じてから続行（SPEC 4.1・4.2・4.6・4.7）。
 //!
 //! `sys::window` の非表示ウィンドウに `App` をつなぎ、届いたことを処理する。
-//! `--simulate` も同じ `App` を使い、トレイを出さずに WM_QUERYENDSESSION を自分に送る。
+//! UI スレッドでは時間のかかる処理（ファイル、レジストリ、ダイアログ、プロセスの走査）をせず、
+//! 別スレッドに回す。シャットダウンの問い合わせにいつでもすぐ答えるため。
+//! `--simulate` も同じ `App` を使い、トレイを出さず、状態ファイルや一時停止にも触らない。
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, bail};
 use tracing::{info, warn};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
+use crate::config::{self, Config, Mode};
 use crate::detect::{Candidate, Level};
-use crate::guard::{self, Decision};
+use crate::guard::{self, Decision, Inputs, Pass};
+use crate::history::{self, EndRecord, GuardState, Learned, Pause, QueryDecision, QueryRecord};
 use crate::i18n::Lang;
+use crate::report::ShutdownKind;
 use crate::reports::{self, DisplayEnv};
+use crate::sys::power::{CloseResult, Operation};
 use crate::sys::window::{self, Handler, MenuItem, MenuKind, TrayEvent, WindowRef};
+use crate::time::{TimeZone, Timestamp};
 use crate::{icon, paths, render, sys};
 
 /// 同時に 1 つだけ動かすための mutex 名（同じログオンセッションの中で）
@@ -34,10 +42,20 @@ const ID_CHECK: u32 = 2;
 const ID_REPORT: u32 = 3;
 const ID_AUTOSTART: u32 = 4;
 const ID_EXIT: u32 = 5;
+const ID_HISTORY: u32 = 6;
+const ID_PROPOSALS: u32 = 7;
+const ID_SETTINGS: u32 = 8;
+const ID_PAUSE_ONCE: u32 = 9;
+const ID_PAUSE_TODAY: u32 = 10;
+const ID_RESUME: u32 = 11;
 /// 別スレッドの「今チェック」が終わった知らせ（`WindowRef::post` の ID）
 const MSG_CHECK_DONE: u32 = 1;
+/// 学習リストの候補を聞き終わった知らせ
+const MSG_PROPOSALS_DONE: u32 = 2;
 /// これより長く終わらない「今チェック」は見捨てて、やり直せるようにする
 const CHECK_STALE: Duration = Duration::from_secs(30);
+/// WM_ENDSESSION で状態ファイルを書き終わるのを待つ最長時間
+const END_WRITE_WAIT: Duration = Duration::from_millis(300);
 
 /// `--simulate` で判定にわざと入れる失敗（環境変数 SHUTDOWN_LENS_FAULT）。
 #[derive(Debug, Clone, Copy)]
@@ -69,6 +87,11 @@ impl Fault {
     }
 }
 
+/// 閉じてから続行で、シャットダウンをやり直さない（開発用。SPEC 4.7）
+fn dry_run() -> bool {
+    std::env::var("SHUTDOWN_LENS_DRY_RUN").is_ok_and(|v| v == "1")
+}
+
 /// 直近の WM_QUERYENDSESSION の結果（`--simulate` の表示用）。
 pub struct LastQuery {
     pub decision: Decision,
@@ -79,9 +102,33 @@ thread_local! {
     static LAST_QUERY: RefCell<Option<LastQuery>> = const { RefCell::new(None) };
 }
 
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// 現地時刻の今日の日付（`2026-12-15`）。
+fn today() -> String {
+    let c = sys::tz::SystemTimeZone.to_local(Timestamp::from_unix_millis(now_ms()));
+    format!("{:04}-{:02}-{:02}", c.year, c.month, c.day)
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 名前付きのスレッドで `f` を動かす。作れなければログだけ残す。
+fn spawn_quietly(name: &str, f: impl FnOnce() + Send + 'static) {
+    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f) {
+        warn!("スレッド {name} を作れない: {e}");
+    }
+}
+
 struct Icons {
     normal: HICON,
     attention: HICON,
+    paused: HICON,
 }
 
 impl Icons {
@@ -94,6 +141,7 @@ impl Icons {
         Self {
             normal: make(icon::NORMAL),
             attention: make(icon::ATTENTION),
+            paused: make(icon::PAUSED),
         }
     }
 }
@@ -104,18 +152,80 @@ enum BalloonTarget {
     Report,
 }
 
+/// 状態ファイル。`path` が `None`（--simulate）なら書かない。
+#[derive(Clone)]
+struct StateFile {
+    path: Option<PathBuf>,
+    state: Arc<Mutex<GuardState>>,
+}
+
+impl StateFile {
+    /// 中身を変えて、ファイルに書く（書けなくてもログだけ）。
+    fn update(&self, f: impl FnOnce(&mut GuardState)) {
+        let mut s = lock(&self.state);
+        f(&mut s);
+        if let Some(path) = &self.path
+            && let Err(e) = history::write_json(path, &*s)
+        {
+            warn!("状態ファイルを書けない: {e}");
+        }
+    }
+
+    /// 別スレッドで書く。
+    fn update_in_background(&self, f: impl FnOnce(&mut GuardState) + Send + 'static) {
+        let me = self.clone();
+        spawn_quietly("state-write", move || me.update(f));
+    }
+}
+
+/// 一時停止。`path` が `None`（--simulate）なら書かない。
+#[derive(Clone)]
+struct PauseFile {
+    path: Option<PathBuf>,
+    pause: Arc<Mutex<Pause>>,
+}
+
+impl PauseFile {
+    fn set(&self, p: Pause) {
+        *lock(&self.pause) = p.clone();
+        if let Some(path) = self.path.clone() {
+            spawn_quietly("pause-write", move || {
+                if let Err(e) = history::write_json(&path, &p) {
+                    warn!("一時停止の状態を書けない: {e}");
+                }
+            });
+        }
+    }
+
+    fn active(&self) -> bool {
+        lock(&self.pause).active(&today())
+    }
+}
+
 struct App {
     lang: Lang,
     version: &'static str,
-    delayed: Arc<HashSet<String>>,
     simulate: bool,
-    /// Guard で止めた候補（WM_ENDSESSION で通知に使う）
-    blocked: Option<Vec<Candidate>>,
+    /// 判定の材料（学習リストは承認で変わる）
+    inputs: Arc<Mutex<Inputs>>,
+    /// 最後に読んだ設定（メニューの表示用。判定のたびに読み直す）
+    config: Arc<Mutex<Config>>,
+    state: StateFile,
+    pause: PauseFile,
+    /// 閉じてから続行のやり直しを 1 回だけ素通しにする
+    resume_once: Arc<AtomicBool>,
+    /// Guard で止めた候補と元の操作（WM_ENDSESSION で使う）
+    blocked: Option<(Vec<Candidate>, Option<ShutdownKind>)>,
     report_path: Option<PathBuf>,
     /// 前回のシャットダウンに問題があり、まだレポートを開いていないときの見出し
     attention: Option<String>,
     /// 起動時に通知を出すか（同じシャットダウンでは 1 回だけ）
     notify_on_start: bool,
+    /// 起動時に知らせること（設定の誤り、学習リストの新しい候補）
+    startup_notices: Vec<(String, String)>,
+    /// 学習リストに提案する exe（パス、回数）
+    proposals: Arc<Mutex<Vec<(String, u32)>>>,
+    proposals_running: bool,
     icons: Option<Icons>,
     /// トレイアイコンを出せているか。出せていない間は Guard を素通しにする（SPEC 8.1）
     icon_shown: bool,
@@ -136,8 +246,43 @@ struct App {
 type CheckSlot = Arc<Mutex<Option<(u64, Result<Vec<Candidate>, String>)>>>;
 
 impl App {
+    fn new(lang: Lang, version: &'static str, simulate: bool) -> Self {
+        Self {
+            lang,
+            version,
+            simulate,
+            inputs: Arc::default(),
+            config: Arc::default(),
+            state: StateFile {
+                path: None,
+                state: Arc::default(),
+            },
+            pause: PauseFile {
+                path: None,
+                pause: Arc::default(),
+            },
+            resume_once: Arc::default(),
+            blocked: None,
+            report_path: None,
+            attention: None,
+            notify_on_start: false,
+            startup_notices: Vec::new(),
+            proposals: Arc::default(),
+            proposals_running: false,
+            icons: None,
+            icon_shown: false,
+            check_result: CheckSlot::default(),
+            check_started: None,
+            check_gen: 0,
+            autostart_on: Arc::default(),
+            autostart_lock: Arc::default(),
+            balloon: BalloonTarget::None,
+        }
+    }
+
     fn current_icon(&self) -> HICON {
         match &self.icons {
+            Some(i) if self.pause.active() => i.paused,
             Some(i) if self.attention.is_some() => i.attention,
             Some(i) => i.normal,
             None => HICON::default(),
@@ -145,7 +290,17 @@ impl App {
     }
 
     fn tip(&self) -> String {
-        self.lang.tray_tip(self.attention.as_deref())
+        if self.pause.active() {
+            self.lang.tray_tip_paused().to_string()
+        } else {
+            self.lang.tray_tip(self.attention.as_deref())
+        }
+    }
+
+    fn refresh_icon(&self, hwnd: HWND) {
+        if self.icon_shown {
+            window::tray_update(hwnd, self.current_icon(), &self.tip());
+        }
     }
 
     fn add_icon(&mut self, hwnd: HWND) {
@@ -162,18 +317,86 @@ impl App {
         // ブラウザーの起動を待たない（UI スレッドはシャットダウンの問い合わせにすぐ答える）
         sys::shell::open_in_background(path.clone(), |e| warn!("レポートを開けない: {e}"));
         if self.attention.take().is_some() {
-            window::tray_update(hwnd, self.current_icon(), &self.tip());
+            self.refresh_icon(hwnd);
         }
     }
 
+    /// 履歴を HTML にして開く（別スレッド）。
+    fn open_history(&self) {
+        let (lang, version) = (self.lang, self.version);
+        spawn_quietly("history", move || {
+            let (Some(src), Some(dir)) = (paths::history_file(), paths::data_dir()) else {
+                return;
+            };
+            let entries = history::read_history(&src);
+            let env = DisplayEnv::new(lang, version);
+            let html = render::history_html(&entries, &env.context());
+            let out = dir.join("history.html");
+            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&out, html)) {
+                warn!("履歴を書けない: {e}");
+                return;
+            }
+            sys::shell::open_in_background(out, |e| warn!("履歴を開けない: {e}"));
+        });
+    }
+
+    /// 設定ファイルを開く（なければ雛形を書く。別スレッド）。
+    fn open_settings(&self) {
+        spawn_quietly("settings", || {
+            let Some(path) = paths::config_file() else {
+                return;
+            };
+            if !path.exists() {
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                if let Err(e) = std::fs::write(&path, config::TEMPLATE) {
+                    warn!("設定ファイルを作れない: {e}");
+                    return;
+                }
+            }
+            if let Err(e) = std::process::Command::new("notepad.exe").arg(&path).spawn() {
+                warn!("メモ帳を起動できない: {e}");
+            }
+        });
+    }
+
     /// 素通しを記録して true を返す。
-    fn record_pass(&self, lparam: u32, pass: guard::Pass, start: Instant) -> bool {
+    fn record_pass(&self, lparam: u32, pass: Pass, start: Instant) -> bool {
         let elapsed = start.elapsed();
+        let started_ms = now_ms() - elapsed.as_millis() as i64;
         info!(
             "WM_QUERYENDSESSION lParam=0x{lparam:08X}: 素通し（{}）{} ms",
             self.lang.pass_reason(&pass),
             elapsed.as_millis()
         );
+        // 判定スレッドが書いた「判定中」を、最終の判定で書き直す（待たない）
+        let detail = self.lang.pass_reason(&pass);
+        let notify = pass == Pass::ModeNotify;
+        let decision = if notify {
+            QueryDecision::Notify
+        } else {
+            QueryDecision::Pass
+        };
+        self.state
+            .update_in_background(move |s| match s.query.as_mut() {
+                // 今回の判定スレッドが書いた記録なら、判定だけ書き直す
+                Some(q) if q.at >= started_ms - 1_000 => {
+                    q.decision = decision;
+                    q.detail = detail;
+                }
+                // 判定スレッドを動かさずに素通しした（lParam・一時停止など）。新しく記録する
+                _ => {
+                    s.query = Some(QueryRecord {
+                        at: started_ms,
+                        lparam,
+                        decision,
+                        detail,
+                        candidates: Vec::new(),
+                    });
+                    s.end = None;
+                }
+            });
         LAST_QUERY.with(|l| {
             *l.borrow_mut() = Some(LastQuery {
                 decision: Decision::Allow(pass),
@@ -201,15 +424,21 @@ impl App {
         // 実行ごとに番号を振る。見捨てた古い実行の結果が、新しい実行を邪魔しないように
         self.check_gen += 1;
         let gen_no = self.check_gen;
-        let delayed = Arc::clone(&self.delayed);
+        let inputs = Arc::clone(&self.inputs);
+        let config_slot = Arc::clone(&self.config);
         let slot = Arc::clone(&self.check_result);
         let target = WindowRef::new(hwnd);
         let spawned = std::thread::Builder::new()
             .name("check-now".into())
             .spawn(move || {
-                let result = std::panic::catch_unwind(|| guard::scan(&delayed))
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("panic")))
-                    .map_err(|e| format!("{e:#}"));
+                let result = std::panic::catch_unwind(|| {
+                    let loaded = config::load(paths::config_file().as_deref());
+                    *lock(&config_slot) = loaded.config.clone();
+                    let inputs = lock(&inputs).clone();
+                    guard::scan(&inputs, &loaded.config)
+                })
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("panic")))
+                .map_err(|e| format!("{e:#}"));
                 if let Ok(mut s) = slot.lock()
                     && s.as_ref().is_none_or(|(g, _)| *g < gen_no)
                 {
@@ -248,15 +477,12 @@ impl App {
                     .filter(|c| c.level == Level::Block)
                     .cloned()
                     .collect();
-                let watch = render::unique_labels(
-                    &cands
-                        .iter()
-                        .filter(|c| c.level == Level::Watch)
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                    self.lang,
-                )
-                .len();
+                let watch: Vec<Candidate> = cands
+                    .iter()
+                    .filter(|c| c.level == Level::Watch)
+                    .cloned()
+                    .collect();
+                let watch = render::unique_labels(&watch, self.lang).len();
                 let names =
                     (!block.is_empty()).then(|| render::names_summary(&block, self.lang, 3));
                 window::tray_balloon(
@@ -274,12 +500,10 @@ impl App {
     /// 自動起動を切り替える。レジストリの読み書きは別スレッドで行う。
     fn toggle_autostart(&self) {
         let state = Arc::clone(&self.autostart_on);
-        let lock = Arc::clone(&self.autostart_lock);
+        let lock_ = Arc::clone(&self.autostart_lock);
         spawn_quietly("autostart", move || {
             // 読んでから書くまでを 1 つずつ（続けて押されても食い違わない）
-            let _guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _guard = lock(&lock_);
             let Some(cmd) = autostart_command() else {
                 return;
             };
@@ -296,64 +520,123 @@ impl App {
         });
     }
 
+    /// 学習リストの候補を 1 件ずつ聞く（別スレッド）。
+    fn ask_proposals(&mut self, hwnd: HWND) {
+        if self.proposals_running {
+            return;
+        }
+        self.proposals_running = true;
+        let lang = self.lang;
+        let proposals = Arc::clone(&self.proposals);
+        let inputs = Arc::clone(&self.inputs);
+        let target = WindowRef::new(hwnd);
+        spawn_quietly("proposals", move || {
+            let Some(path) = paths::learned_file() else {
+                target.post(MSG_PROPOSALS_DONE);
+                return;
+            };
+            let mut learned: Learned = history::read_json(&path).unwrap_or_default();
+            let list = lock(&proposals).clone();
+            for (exe_path, count) in list {
+                let name = crate::report::file_name(&exe_path).to_string();
+                let question = lang.proposal_question(&name, &exe_path, count);
+                if window::ask_yes_no(&question, "ShutdownLens") {
+                    learned.approved.push(exe_path.clone());
+                    lock(&inputs).learned.insert(exe_path.clone());
+                } else {
+                    learned.rejected.push(exe_path.clone());
+                }
+                lock(&proposals).retain(|(p, _)| *p != exe_path);
+                if let Err(e) = history::write_json(&path, &learned) {
+                    warn!("学習リストを書けない: {e}");
+                }
+            }
+            target.post(MSG_PROPOSALS_DONE);
+        });
+    }
+
     fn show_menu(&mut self, hwnd: HWND) {
         let lang = self.lang;
-        let status = lang.menu_status(self.version, self.delayed.len());
+        let paused = self.pause.active();
+        let mode = lock(&self.config).mode;
+        let watched = lock(&self.inputs).delayed.len();
+        let status = if paused {
+            lang.status_paused(self.version)
+        } else {
+            lang.status_mode(self.version, mode, watched)
+        };
+        let n_proposals = lock(&self.proposals).len();
+        let proposals_text = lang.menu_proposals(n_proposals);
         let autostart_on = self.autostart_on.load(Ordering::Relaxed);
-        let items = [
-            MenuItem {
-                id: ID_STATUS,
-                text: &status,
-                kind: MenuKind::Disabled,
+        let sep = || MenuItem {
+            id: 0,
+            text: "",
+            kind: MenuKind::Separator,
+        };
+        let item = |id, text, enabled: bool| MenuItem {
+            id,
+            text,
+            kind: if enabled {
+                MenuKind::Normal
+            } else {
+                MenuKind::Disabled
             },
-            MenuItem {
-                id: 0,
-                text: "",
-                kind: MenuKind::Separator,
-            },
-            MenuItem {
-                id: ID_CHECK,
-                text: lang.menu_check(),
-                kind: MenuKind::Normal,
-            },
-            MenuItem {
-                id: ID_REPORT,
-                text: lang.menu_report(),
-                kind: if self.report_path.is_some() {
-                    MenuKind::Normal
-                } else {
-                    MenuKind::Disabled
-                },
-            },
-            MenuItem {
-                id: 0,
-                text: "",
-                kind: MenuKind::Separator,
-            },
-            MenuItem {
-                id: ID_AUTOSTART,
-                text: lang.menu_autostart(),
-                kind: if autostart_on {
-                    MenuKind::Checked
-                } else {
-                    MenuKind::Normal
-                },
-            },
-            MenuItem {
-                id: 0,
-                text: "",
-                kind: MenuKind::Separator,
-            },
-            MenuItem {
-                id: ID_EXIT,
-                text: lang.menu_exit(),
-                kind: MenuKind::Normal,
-            },
+        };
+        let mut items = vec![
+            item(ID_STATUS, &status, false),
+            sep(),
+            item(ID_CHECK, lang.menu_check(), true),
+            item(ID_REPORT, lang.menu_report(), self.report_path.is_some()),
+            item(ID_HISTORY, lang.menu_history(), true),
         ];
+        if n_proposals > 0 && !self.proposals_running {
+            items.push(item(ID_PROPOSALS, &proposals_text, true));
+        }
+        items.push(sep());
+        if paused {
+            items.push(item(ID_RESUME, lang.menu_resume(), true));
+        } else {
+            items.push(item(ID_PAUSE_ONCE, lang.menu_pause_once(), true));
+            items.push(item(ID_PAUSE_TODAY, lang.menu_pause_today(), true));
+        }
+        items.push(item(ID_SETTINGS, lang.menu_settings(), true));
+        items.push(MenuItem {
+            id: ID_AUTOSTART,
+            text: lang.menu_autostart(),
+            kind: if autostart_on {
+                MenuKind::Checked
+            } else {
+                MenuKind::Normal
+            },
+        });
+        items.push(sep());
+        items.push(item(ID_EXIT, lang.menu_exit(), true));
+
         match window::popup_menu(hwnd, &items) {
             Some(ID_CHECK) => self.check_now(hwnd),
             Some(ID_REPORT) => self.open_report(hwnd),
+            Some(ID_HISTORY) => self.open_history(),
+            Some(ID_PROPOSALS) => self.ask_proposals(hwnd),
+            Some(ID_SETTINGS) => self.open_settings(),
             Some(ID_AUTOSTART) => self.toggle_autostart(),
+            Some(ID_PAUSE_ONCE) => {
+                self.pause.set(Pause {
+                    once: true,
+                    day: None,
+                });
+                self.refresh_icon(hwnd);
+            }
+            Some(ID_PAUSE_TODAY) => {
+                self.pause.set(Pause {
+                    once: false,
+                    day: Some(today()),
+                });
+                self.refresh_icon(hwnd);
+            }
+            Some(ID_RESUME) => {
+                self.pause.set(Pause::default());
+                self.refresh_icon(hwnd);
+            }
             Some(ID_EXIT) => {
                 info!("メニューから終了");
                 window::destroy(hwnd);
@@ -363,16 +646,13 @@ impl App {
     }
 
     /// 初めての起動なら、自動起動を登録するか聞く（1 回だけ）。
-    /// 初めての起動なら、自動起動を登録するか聞く（1 回だけ）。
     /// ファイル・レジストリ・ダイアログはすべて別スレッドで行う（UI スレッドを止めない）。
     fn ask_autostart_once(&self) {
         let lang = self.lang;
         let state = Arc::clone(&self.autostart_on);
-        let lock = Arc::clone(&self.autostart_lock);
+        let lock_ = Arc::clone(&self.autostart_lock);
         spawn_quietly("autostart-ask", move || {
-            let _guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _guard = lock(&lock_);
             let Some(marker) = paths::data_dir().map(|d| d.join(ASKED_MARKER)) else {
                 return;
             };
@@ -397,6 +677,76 @@ impl App {
             }
         });
     }
+
+    /// 止めた後にキャンセルされたら、閉じてから続行するか聞く（別スレッド。SPEC 4.7）。
+    fn offer_close_and_continue(
+        &self,
+        hwnd: HWND,
+        cands: Vec<Candidate>,
+        kind: Option<ShutdownKind>,
+    ) {
+        let lang = self.lang;
+        let grace = Duration::from_secs(u64::from(lock(&self.config).close.grace_seconds));
+        let resume_once = Arc::clone(&self.resume_once);
+        let state = self.state.clone();
+        let target = WindowRef::new(hwnd);
+        spawn_quietly("close-and-continue", move || {
+            let names: Vec<String> = render::unique_labels(&cands, lang)
+                .into_iter()
+                .map(|(l, _)| format!("・{l}"))
+                .collect();
+            let op = match &kind {
+                Some(ShutdownKind::Restart) => Some(Operation::Restart),
+                Some(ShutdownKind::PowerOff) => Some(Operation::PowerOff),
+                _ => None,
+            };
+            let kind_text = op.map(|_| lang.kind(kind.as_ref().unwrap_or(&ShutdownKind::PowerOff)));
+            let question = lang.close_question(&names.join("\n"), kind_text.as_deref());
+            if !window::ask_yes_no(&question, "ShutdownLens") {
+                info!("閉じてから続行：そのまま");
+                return;
+            }
+
+            let mut failed = Vec::new();
+            for c in &cands {
+                let Some(path) = c.exe_path.as_deref() else {
+                    continue;
+                };
+                match sys::power::close_process(c.pid, path, c.created, grace) {
+                    CloseResult::Closed | CloseResult::AlreadyGone => {}
+                    CloseResult::Failed(e) => {
+                        warn!("閉じられない: pid {} {path}: {e}", c.pid);
+                        failed.push(render::candidate_label(c, lang));
+                    }
+                }
+            }
+            if !failed.is_empty() {
+                target.balloon(
+                    lang.close_failed_title(),
+                    &lang.close_failed_body(&failed.join("、")),
+                    true,
+                );
+                return;
+            }
+            state.update(|s| s.closed_and_continued = true);
+            match op {
+                Some(op) if !dry_run() => {
+                    info!("閉じてから続行：{op:?} をやり直す");
+                    resume_once.store(true, Ordering::SeqCst);
+                    if let Err(e) = sys::power::initiate(op) {
+                        resume_once.store(false, Ordering::SeqCst);
+                        warn!("シャットダウンをやり直せない: {e}");
+                        target.balloon(lang.closed_title(), lang.closed_body(false), true);
+                    }
+                }
+                Some(op) => {
+                    info!("閉じてから続行：DRY RUN のため {op:?} はやり直さない");
+                    target.balloon(lang.closed_title(), lang.closed_body(true), false);
+                }
+                None => target.balloon(lang.closed_title(), lang.closed_body(false), false),
+            }
+        });
+    }
 }
 
 impl Handler for App {
@@ -410,6 +760,8 @@ impl Handler for App {
         {
             window::tray_balloon(hwnd, headline, self.lang.texts().notify_open_hint, true);
             self.balloon = BalloonTarget::Report;
+        } else if let Some((title, body)) = self.startup_notices.first() {
+            window::tray_balloon(hwnd, title, body, false);
         }
         self.ask_autostart_once();
     }
@@ -417,46 +769,87 @@ impl Handler for App {
     fn query_end_session(&mut self, hwnd: HWND, lparam: u32) -> bool {
         let start = Instant::now();
         if !self.simulate && !self.icon_shown {
-            return self.record_pass(lparam, guard::Pass::NoTrayIcon, start);
+            return self.record_pass(lparam, Pass::NoTrayIcon, start);
         }
-        let delayed = Arc::clone(&self.delayed);
+        if guard::check_flags(lparam).is_none() {
+            if self.resume_once.swap(false, Ordering::SeqCst) {
+                return self.record_pass(lparam, Pass::Resumed, start);
+            }
+            if !self.simulate && self.pause.active() {
+                // 「次の 1 回だけ」はここで使い切る
+                if lock(&self.pause.pause).once {
+                    self.pause.set(Pause::default());
+                }
+                return self.record_pass(lparam, Pass::Paused, start);
+            }
+        }
+
+        let inputs = Arc::clone(&self.inputs);
+        let config_slot = Arc::clone(&self.config);
+        let state = self.state.clone();
         let fault = if self.simulate {
             Fault::from_env()
         } else {
             None
         };
         // 問い合わせを受けた時刻から 1 秒。判定も、理由文の登録も、この中で終える。
-        // 理由文は判定スレッドで作り、UI スレッドは登録するだけにする
+        // 設定の読み込み・理由文の作成・状態ファイルの記録は判定スレッドで行う
         let deadline = start + guard::TIME_LIMIT;
         let lang = self.lang;
         let decision = guard::evaluate(lparam, deadline, move || {
             if let Some(f) = fault {
                 f.apply()?;
             }
-            let mut findings = guard::collect(&delayed)?;
+            let loaded = config::load(paths::config_file().as_deref());
+            *lock(&config_slot) = loaded.config.clone();
+            let inputs = lock(&inputs).clone();
+            let mut findings = guard::collect(&inputs, &loaded.config)?;
             findings.reason = render::block_reason(&findings.to_block, lang);
+            let candidates: Vec<String> = render::unique_labels(&findings.to_block, lang)
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect();
+            state.update(|s| {
+                s.query = Some(QueryRecord {
+                    at: now_ms(),
+                    lparam,
+                    decision: QueryDecision::Checking,
+                    detail: String::new(),
+                    candidates,
+                });
+                s.end = None;
+                s.closed_and_continued = false;
+            });
             Ok(findings)
         });
 
         match decision {
             Decision::Allow(pass) => self.record_pass(lparam, pass, start),
             Decision::Block { .. } if Instant::now() >= deadline => {
-                self.record_pass(lparam, guard::Pass::TimedOut, start)
+                self.record_pass(lparam, Pass::TimedOut, start)
             }
-            Decision::Block { candidates, reason } => {
+            Decision::Block {
+                candidates,
+                reason,
+                kind,
+            } => {
                 if !window::block_reason_set(hwnd, &reason) {
                     warn!("理由文を設定できないので素通し");
                     return self.record_pass(
                         lparam,
-                        guard::Pass::Failed("ShutdownBlockReasonCreate".into()),
+                        Pass::Failed("ShutdownBlockReasonCreate".into()),
                         start,
                     );
                 }
                 info!("WM_QUERYENDSESSION: 止める（{reason}）");
-                self.blocked = Some(candidates.clone());
+                self.blocked = Some((candidates.clone(), kind.clone()));
                 LAST_QUERY.with(|l| {
                     *l.borrow_mut() = Some(LastQuery {
-                        decision: Decision::Block { candidates, reason },
+                        decision: Decision::Block {
+                            candidates,
+                            reason,
+                            kind,
+                        },
                         elapsed: start.elapsed(),
                     })
                 });
@@ -464,8 +857,13 @@ impl Handler for App {
                 if Instant::now() >= deadline {
                     window::block_reason_clear(hwnd);
                     self.blocked = None;
-                    return self.record_pass(lparam, guard::Pass::TimedOut, start);
+                    return self.record_pass(lparam, Pass::TimedOut, start);
                 }
+                self.state.update_in_background(|s| {
+                    if let Some(q) = s.query.as_mut() {
+                        q.decision = QueryDecision::Block;
+                    }
+                });
                 false
             }
         }
@@ -473,19 +871,27 @@ impl Handler for App {
 
     fn end_session(&mut self, hwnd: HWND, ending: bool) {
         window::block_reason_clear(hwnd);
-        let Some(cands) = self.blocked.take() else {
+        // 状態ファイルは別スレッドで書き、最大 300 ms だけ待つ（シャットダウンを遅らせない）
+        if !self.simulate {
+            let (tx, rx) = mpsc::channel();
+            let state = self.state.clone();
+            spawn_quietly("state-end", move || {
+                state.update(|s| {
+                    s.end = Some(EndRecord {
+                        at: now_ms(),
+                        ending,
+                    });
+                });
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(END_WRITE_WAIT);
+        }
+        let Some((cands, kind)) = self.blocked.take() else {
             return;
         };
         info!("WM_ENDSESSION: ending={ending}");
         if !ending && !self.simulate {
-            let names = render::names_summary(&cands, self.lang, 3);
-            window::tray_balloon(
-                hwnd,
-                self.lang.blocked_title(),
-                &self.lang.blocked_body(&names),
-                true,
-            );
-            self.balloon = BalloonTarget::None;
+            self.offer_close_and_continue(hwnd, cands, kind);
         }
     }
 
@@ -507,16 +913,11 @@ impl Handler for App {
     }
 
     fn app_message(&mut self, hwnd: HWND, id: u32) {
-        if id == MSG_CHECK_DONE {
-            self.show_check_result(hwnd);
+        match id {
+            MSG_CHECK_DONE => self.show_check_result(hwnd),
+            MSG_PROPOSALS_DONE => self.proposals_running = false,
+            _ => {}
         }
-    }
-}
-
-/// 名前付きのスレッドで `f` を動かす。作れなければログだけ残す。
-fn spawn_quietly(name: &str, f: impl FnOnce() + Send + 'static) {
-    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f) {
-        warn!("スレッド {name} を作れない: {e}");
     }
 }
 
@@ -543,60 +944,115 @@ pub fn run(lang: Lang, version: &'static str) -> Result<()> {
         return Ok(());
     };
     let env = DisplayEnv::new(lang, version);
+    let mut app = App::new(lang, version, false);
 
-    let (report, delayed) = match reports::analyze_recent() {
-        Ok((r, d)) => (Some(r), d),
-        Err(e) => {
-            // 読めなくても Guard（実績なし＝止めない）とトレイは動かす
-            warn!("イベントログを読めない: {e:#}");
-            (None, HashSet::new())
-        }
+    // ウィンドウを作る前に読む（このときはまだシャットダウンの問い合わせは来ない）
+    let loaded = config::load(paths::config_file().as_deref());
+    if let Some(err) = &loaded.error {
+        warn!("設定ファイルを読めない: {err}");
+        app.startup_notices.push((
+            lang.config_error_title().into(),
+            lang.config_error_body(err),
+        ));
+    }
+    let learned_path = paths::learned_file();
+    let mut learned: Learned = learned_path
+        .as_deref()
+        .and_then(history::read_json)
+        .unwrap_or_default();
+
+    // 前回の起動中の状態ファイルを、上書きする前に読む
+    let state_path = paths::state_file();
+    let previous_state: Option<GuardState> = state_path.as_deref().and_then(history::read_json);
+
+    let mut inputs = Inputs {
+        delayed: Default::default(),
+        learned: learned.approved_set(),
     };
+    match reports::analyze_recent(&loaded.config, previous_state.as_ref()) {
+        Ok(analysis) => {
+            inputs.delayed = analysis.delayed();
+            let report = &analysis.report;
+            reports::record_history(report);
+            match reports::save_html(report, &env, None) {
+                Ok((path, created)) => {
+                    app.notify_on_start = report.needs_attention() && created;
+                    app.report_path = Some(path);
+                }
+                Err(e) => warn!("レポートを保存できない: {e:#}"),
+            }
+            if report.needs_attention() {
+                app.attention = Some(render::headline(report, &env.context()));
+            }
+            // 学習リストの候補
+            let ignore = loaded.config.ignore_patterns();
+            let interpreters = &loaded.config.detect.interpreters;
+            let proposals = history::proposals(
+                &analysis.delay_counts,
+                &learned,
+                |name| interpreters.iter().any(|i| i.eq_ignore_ascii_case(name)),
+                |path| {
+                    ignore
+                        .iter()
+                        .any(|p| p.matches(crate::report::file_name(path), Some(path)))
+                },
+            );
+            let new: Vec<String> = proposals
+                .iter()
+                .map(|(p, _)| p.clone())
+                .filter(|p| !learned.notified.contains(p))
+                .collect();
+            if !new.is_empty() {
+                app.startup_notices.push((
+                    lang.proposals_title().into(),
+                    lang.proposals_body(proposals.len()),
+                ));
+                learned.notified.extend(new);
+                if let Some(p) = &learned_path
+                    && let Err(e) = history::write_json(p, &learned)
+                {
+                    warn!("学習リストを書けない: {e}");
+                }
+            }
+            *lock(&app.proposals) = proposals;
+        }
+        // 読めなくても Guard（実績なし＝止めない）とトレイは動かす
+        Err(e) => warn!("イベントログを読めない: {e:#}"),
+    }
     info!(
-        "シャットダウンを遅らせた記録のある exe: {} 件",
-        delayed.len()
+        "記録のある exe: {} 件、学習リスト: {} 件",
+        inputs.delayed.len(),
+        inputs.learned.len()
     );
 
-    let mut report_path = None;
-    let mut notify_on_start = false;
-    if let Some(r) = &report {
-        match reports::save_html(r, &env, None) {
-            Ok((path, created)) => {
-                notify_on_start = r.needs_attention() && created;
-                report_path = Some(path);
-            }
-            Err(e) => warn!("レポートを保存できない: {e:#}"),
-        }
-    }
-    let attention = report
-        .as_ref()
-        .filter(|r| r.needs_attention())
-        .map(|r| render::headline(r, &env.context()));
+    // 今回の状態ファイルを始める
+    app.state = StateFile {
+        path: state_path,
+        state: Arc::new(Mutex::new(GuardState {
+            started_at: now_ms(),
+            ..Default::default()
+        })),
+    };
+    app.state.update(|_| {});
+    app.pause = PauseFile {
+        pause: Arc::new(Mutex::new(
+            paths::pause_file()
+                .as_deref()
+                .and_then(history::read_json)
+                .unwrap_or_default(),
+        )),
+        path: paths::pause_file(),
+    };
+    *lock(&app.inputs) = inputs;
+    *lock(&app.config) = loaded.config;
+    app.icons = Some(Icons::new());
+    app.autostart_on = Arc::new(AtomicBool::new(
+        autostart_command().is_some_and(|c| autostart_enabled(&c)),
+    ));
 
     if !window::request_first_shutdown_notification() {
         warn!("SetProcessShutdownParameters に失敗");
     }
-
-    // ウィンドウを作る前に読む（このときはまだシャットダウンの問い合わせは来ない）
-    let autostart_now = autostart_command().is_some_and(|c| autostart_enabled(&c));
-    let app = App {
-        lang,
-        version,
-        delayed: Arc::new(delayed),
-        simulate: false,
-        blocked: None,
-        report_path,
-        attention,
-        notify_on_start,
-        icons: Some(Icons::new()),
-        icon_shown: false,
-        check_result: CheckSlot::default(),
-        check_started: None,
-        check_gen: 0,
-        autostart_on: Arc::new(AtomicBool::new(autostart_now)),
-        autostart_lock: Arc::default(),
-        balloon: BalloonTarget::None,
-    };
     window::create(CLASS_RESIDENT, Box::new(app))?;
     window::run_message_loop();
     info!("終了");
@@ -612,33 +1068,25 @@ pub struct Simulation {
     pub last: Option<LastQuery>,
 }
 
-/// 自分のウィンドウに WM_QUERYENDSESSION を送り、Guard の判定を確かめる。本物のシャットダウンは起こさない。
+/// 自分のウィンドウに WM_QUERYENDSESSION を送り、Guard の判定を確かめる。
+/// 本物のシャットダウンは起こさず、状態ファイルや一時停止にも触らない。
 pub fn simulate(lang: Lang, version: &'static str, lparam: u32) -> Result<Simulation> {
-    let delayed = match reports::analyze_recent() {
-        Ok((_, d)) => d,
+    let loaded = config::load(paths::config_file().as_deref());
+    let learned: Learned = paths::learned_file()
+        .as_deref()
+        .and_then(history::read_json)
+        .unwrap_or_default();
+    let delayed = match reports::analyze_recent(&loaded.config, None) {
+        Ok(a) => a.delayed(),
         Err(e) => {
             warn!("イベントログを読めない: {e:#}");
-            HashSet::new()
+            Default::default()
         }
     };
-    let autostart_now = false;
-    let app = App {
-        lang,
-        version,
-        delayed: Arc::new(delayed),
-        simulate: true,
-        blocked: None,
-        report_path: None,
-        attention: None,
-        notify_on_start: false,
-        icons: None,
-        icon_shown: false,
-        check_result: CheckSlot::default(),
-        check_started: None,
-        check_gen: 0,
-        autostart_on: Arc::new(AtomicBool::new(autostart_now)),
-        autostart_lock: Arc::default(),
-        balloon: BalloonTarget::None,
+    let app = App::new(lang, version, true);
+    *lock(&app.inputs) = Inputs {
+        delayed,
+        learned: learned.approved_set(),
     };
     let hwnd = window::create(CLASS_SIMULATE, Box::new(app))?;
     let start = Instant::now();
@@ -654,6 +1102,15 @@ pub fn simulate(lang: Lang, version: &'static str, lparam: u32) -> Result<Simula
         reason_text,
         last: LAST_QUERY.with(|l| l.borrow_mut().take()),
     })
+}
+
+/// 設定の mode（`doctor` 用）。
+pub fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Ask => "ask",
+        Mode::Notify => "notify",
+        Mode::Off => "off",
+    }
 }
 
 #[cfg(test)]

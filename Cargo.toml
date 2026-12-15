@@ -1,6 +1,6 @@
 [package]
 name = "shutdown-lens"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Windows のシャットダウンが止まる原因を、止まる前に名前で知らせ、止まった後にレポートする"
@@ -15,6 +15,9 @@ thiserror = "2"
 roxmltree = "0.21"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
 
 [dependencies.windows]
 version = "0.101"

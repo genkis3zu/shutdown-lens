@@ -189,6 +189,10 @@ pub struct Report {
     pub com_timeouts: Vec<ComTimeout>,
     pub popups: Vec<Popup>,
     pub hangs: Vec<AppHang>,
+    /// 止まった段階（状態ファイルから。`analyze` は `None` のまま返し、`reports` が埋める）
+    pub stage: Option<crate::history::Stage>,
+    /// 前回のシャットダウンでの Guard の記録（同上）
+    pub guard: Option<crate::history::GuardNote>,
 }
 
 impl Report {
@@ -203,6 +207,8 @@ impl Report {
             com_timeouts: Vec::new(),
             popups: Vec::new(),
             hangs: Vec::new(),
+            stage: None,
+            guard: None,
         }
     }
 

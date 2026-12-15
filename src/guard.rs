@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 
-use crate::detect::{self, Candidate, DEFAULT_INTERPRETERS, Level, Rules};
+use crate::config::{Config, Mode};
+use crate::detect::{self, Candidate, Level, Rules};
+use crate::report::ShutdownKind;
 use crate::{eventlog, report, sys};
 
 /// lParam：アプリを閉じるよう求められた（インストーラーの Restart Manager など）
@@ -29,10 +31,14 @@ const UPDATE_LOOKBACK_MS: u64 = 120_000;
 /// 判定に使う材料。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Findings {
+    /// 設定のモード
+    pub mode: Mode,
     /// 止める段の候補
     pub to_block: Vec<Candidate>,
-    /// 直近の 1074 が Windows Update によるもの
+    /// 直近の 1074 が Windows Update によるもので、設定で止めないことになっている
     pub by_windows_update: bool,
+    /// 直近の 1074 の操作（閉じてから続行でやり直すのに使う）
+    pub kind: Option<ShutdownKind>,
     /// 止めるときの理由文。UI スレッドの仕事を減らすため、判定スレッドで作る（`collect` は空のまま返す）
     pub reason: String,
 }
@@ -45,6 +51,14 @@ pub enum Pass {
     CloseApp,
     /// トレイアイコンを出せていない（存在が見えない状態では止めない。SPEC 8.1）
     NoTrayIcon,
+    /// 一時停止中
+    Paused,
+    /// 閉じてから続行のやり直し（もう一度は止めない）
+    Resumed,
+    /// 設定の mode = "off"
+    ModeOff,
+    /// 設定の mode = "notify"（記録だけ）
+    ModeNotify,
     WindowsUpdate,
     NothingToBlock,
     TimedOut,
@@ -59,6 +73,8 @@ pub enum Decision {
         candidates: Vec<Candidate>,
         /// 理由文（判定スレッドで作ったもの）
         reason: String,
+        /// 元の操作（分からなければ `None`）
+        kind: Option<ShutdownKind>,
     },
 }
 
@@ -76,14 +92,19 @@ pub fn check_flags(lparam: u32) -> Option<Pass> {
 }
 
 pub fn decide(findings: Findings) -> Decision {
-    if findings.by_windows_update {
-        Decision::Allow(Pass::WindowsUpdate)
+    if findings.mode == Mode::Off {
+        Decision::Allow(Pass::ModeOff)
     } else if findings.to_block.is_empty() {
         Decision::Allow(Pass::NothingToBlock)
+    } else if findings.mode == Mode::Notify {
+        Decision::Allow(Pass::ModeNotify)
+    } else if findings.by_windows_update {
+        Decision::Allow(Pass::WindowsUpdate)
     } else {
         Decision::Block {
             candidates: findings.to_block,
             reason: findings.reason,
+            kind: findings.kind,
         }
     }
 }
@@ -117,47 +138,64 @@ where
     }
 }
 
+/// 起動時に読んでおく判定の材料。
+#[derive(Debug, Clone, Default)]
+pub struct Inputs {
+    /// 過去 30 日にシャットダウンを遅らせた exe のパス（小文字）
+    pub delayed: HashSet<String>,
+    /// 学習リストで承認された exe のパス（小文字）
+    pub learned: HashSet<String>,
+}
+
 /// いま動いている候補（止める段・見張りの段）を集める。
-pub fn scan(delayed: &HashSet<String>) -> anyhow::Result<Vec<Candidate>> {
+pub fn scan(inputs: &Inputs, config: &Config) -> anyhow::Result<Vec<Candidate>> {
     let self_pid = std::process::id();
     let session_id =
         sys::process::session_id(self_pid).context("自分のセッション ID を取れない")?;
     let system_root = std::env::var("SystemRoot").ok();
+    let include = config.include_patterns();
+    let ignore = config.ignore_patterns();
     let rules = Rules {
-        interpreters: DEFAULT_INTERPRETERS,
+        interpreters: &config.detect.interpreters,
+        include: &include,
+        ignore: &ignore,
+        learned: &inputs.learned,
         system_root: system_root.as_deref(),
         self_pid,
         session_id,
-        delayed_paths: delayed,
+        delayed_paths: &inputs.delayed,
     };
-    let procs = sys::process::snapshot(|name| rules.is_interpreter(name), session_id)?;
+    let procs = sys::process::snapshot(|name| rules.wants_details(name), session_id)?;
     Ok(detect::find_candidates(&procs, &rules))
 }
 
 /// WM_QUERYENDSESSION のときの判定材料を集める（別スレッドで動く）。
-pub fn collect(delayed: &HashSet<String>) -> anyhow::Result<Findings> {
-    let to_block: Vec<Candidate> = scan(delayed)?
+pub fn collect(inputs: &Inputs, config: &Config) -> anyhow::Result<Findings> {
+    let mut findings = Findings {
+        mode: config.mode,
+        to_block: Vec::new(),
+        by_windows_update: false,
+        kind: None,
+        reason: String::new(),
+    };
+    if config.mode == Mode::Off {
+        return Ok(findings);
+    }
+    findings.to_block = scan(inputs, config)?
         .into_iter()
         .filter(|c| c.level == Level::Block)
         .collect();
-    if to_block.is_empty() {
-        return Ok(Findings {
-            to_block,
-            by_windows_update: false,
-            reason: String::new(),
-        });
+    if findings.to_block.is_empty() || config.mode == Mode::Notify {
+        return Ok(findings);
     }
-    // 止める候補があるときだけ、Windows Update による再起動かを確かめる
-    let latest = eventlog::latest_shutdown_start(UPDATE_LOOKBACK_MS)?;
-    let by_windows_update = latest
+    // 止める候補があるときだけ、直近の 1074 を見る（Windows Update か、元の操作は何か）
+    let latest = eventlog::latest_shutdown_start(UPDATE_LOOKBACK_MS)?
         .as_ref()
-        .and_then(report::shutdown_start_from)
-        .is_some_and(|s| s.by_windows_update);
-    Ok(Findings {
-        to_block,
-        by_windows_update,
-        reason: String::new(),
-    })
+        .and_then(report::shutdown_start_from);
+    findings.by_windows_update =
+        !config.block_on_update_restart && latest.as_ref().is_some_and(|s| s.by_windows_update);
+    findings.kind = latest.map(|s| s.kind);
+    Ok(findings)
 }
 
 #[cfg(test)]
@@ -177,13 +215,18 @@ mod tests {
             name: Some(name.into()),
             parent_name: None,
             level: Level::Block,
+            why: detect::Why::Record,
+            has_visible_window: false,
+            created: None,
         }
     }
 
     fn found(names: &[&str], update: bool) -> Findings {
         Findings {
+            mode: Mode::Ask,
             to_block: names.iter().map(|n| candidate(n)).collect(),
             by_windows_update: update,
+            kind: Some(ShutdownKind::Restart),
             reason: names.join(","),
         }
     }
@@ -216,9 +259,21 @@ mod tests {
             evaluate(0, soon(), || Ok(found(&["mail-hub-mcp"], false))),
             Decision::Block {
                 candidates: vec![candidate("mail-hub-mcp")],
-                reason: "mail-hub-mcp".into()
+                reason: "mail-hub-mcp".into(),
+                kind: Some(ShutdownKind::Restart),
             }
         );
+        let with_mode = |mode| {
+            let mut f = found(&["x"], false);
+            f.mode = mode;
+            decide(f)
+        };
+        assert_eq!(with_mode(Mode::Off), Decision::Allow(Pass::ModeOff));
+        assert_eq!(with_mode(Mode::Notify), Decision::Allow(Pass::ModeNotify));
+        // 止める候補がなければ、notify でも「止める対象なし」
+        let mut none = found(&[], false);
+        none.mode = Mode::Notify;
+        assert_eq!(decide(none), Decision::Allow(Pass::NothingToBlock));
         assert_eq!(
             evaluate(0, soon(), || Ok(found(&[], false))),
             Decision::Allow(Pass::NothingToBlock)

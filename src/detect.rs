@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::config::Pattern;
 use crate::event::Event;
 use crate::report::file_name;
 use crate::report::source::{PROCESS_DELAYED_SHUTDOWN, WINSRVEXT};
@@ -38,14 +39,31 @@ pub struct ProcessInfo {
     pub exe_path: Option<String>,
     pub command_line: Option<String>,
     pub has_visible_window: bool,
+    /// 起動時刻（FILETIME の値）。閉じる前に、PID が使い回されていないかを確かめるのに使う
+    pub created: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
-    /// 実績あり。Guard が止める
+    /// Guard が止める
     Block,
-    /// 実績なし。一覧に出すだけ
+    /// 一覧に出すだけ
     Watch,
+}
+
+/// 候補になった理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// 設定の include に一致
+    Include,
+    /// 学習リストで承認済み
+    Learned,
+    /// インタープリターで、過去にシャットダウンを遅らせた記録がある
+    Record,
+    /// 止める段のプロセスの子（venv の python.exe など）
+    Child,
+    /// インタープリターだが記録はない（見張り）
+    Heuristic,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,10 +76,21 @@ pub struct Candidate {
     pub name: Option<String>,
     pub parent_name: Option<String>,
     pub level: Level,
+    pub why: Why,
+    /// 見えるトップレベルウィンドウを持つ（閉じるときは先に WM_CLOSE を送る）
+    pub has_visible_window: bool,
+    /// 起動時刻（FILETIME の値）
+    pub created: Option<u64>,
 }
 
 pub struct Rules<'a> {
-    pub interpreters: &'a [&'a str],
+    pub interpreters: &'a [String],
+    /// 設定の include（止める段）
+    pub include: &'a [Pattern],
+    /// 設定の ignore（候補にしない。include や学習リストより優先）
+    pub ignore: &'a [Pattern],
+    /// 学習リストで承認された exe のパス（小文字）
+    pub learned: &'a HashSet<String>,
     /// `%SystemRoot%`（この下の exe は対象外）
     pub system_root: Option<&'a str>,
     pub self_pid: u32,
@@ -71,23 +100,44 @@ pub struct Rules<'a> {
 }
 
 impl Rules<'_> {
-    /// 詳しく調べる（開いてパスやコマンドラインを取る）べき exe 名か。
     pub fn is_interpreter(&self, exe_name: &str) -> bool {
         self.interpreters
             .iter()
             .any(|i| i.eq_ignore_ascii_case(exe_name))
     }
+
+    /// 詳しく調べる（開いてパスやコマンドラインを取る）べき exe 名か。
+    pub fn wants_details(&self, exe_name: &str) -> bool {
+        self.is_interpreter(exe_name)
+            || self
+                .include
+                .iter()
+                .any(|p| p.is_path() || p.matches(exe_name, None))
+            || self
+                .learned
+                .iter()
+                .any(|path| crate::report::file_name(path).eq_ignore_ascii_case(exe_name))
+    }
 }
 
 /// イベントから、シャットダウンを遅らせた exe のパス（小文字）を集める。
 pub fn delayed_paths(events: &[Event]) -> HashSet<String> {
-    events
+    delay_counts(events).into_keys().collect()
+}
+
+/// イベントから、シャットダウンを遅らせた exe のパス（小文字）ごとの回数を数える。
+pub fn delay_counts(events: &[Event]) -> HashMap<String, u32> {
+    let mut counts = HashMap::new();
+    for path in events
         .iter()
         .filter(|e| e.is(WINSRVEXT, PROCESS_DELAYED_SHUTDOWN))
         .filter_map(|e| e.data("ProcessImageFileNameWin32"))
         .map(|p| p.trim().to_lowercase())
         .filter(|p| !p.is_empty())
-        .collect()
+    {
+        *counts.entry(path).or_insert(0) += 1;
+    }
+    counts
 }
 
 /// 候補を、止めるもの → 見張り、名前順に並べて返す。
@@ -100,17 +150,36 @@ pub fn find_candidates(procs: &[ProcessInfo], rules: &Rules<'_>) -> Vec<Candidat
     let mut out: Vec<Candidate> = procs
         .iter()
         .filter(|p| p.pid != rules.self_pid && p.session_id == Some(rules.session_id))
-        .filter(|p| rules.is_interpreter(&p.exe_name) && !p.has_visible_window)
         .filter_map(|p| {
+            // パスが取れない＝開けなかった・別ユーザー
             let path = p.exe_path.as_deref()?;
             let lower = path.to_lowercase();
             if system_root.as_deref().is_some_and(|r| lower.starts_with(r)) {
                 return None;
             }
-            let level = if rules.delayed_paths.contains(&lower) {
-                Level::Block
+            if rules
+                .ignore
+                .iter()
+                .any(|i| i.matches(&p.exe_name, Some(path)))
+            {
+                return None;
+            }
+            let why = if rules
+                .include
+                .iter()
+                .any(|i| i.matches(&p.exe_name, Some(path)))
+            {
+                Why::Include
+            } else if rules.learned.contains(&lower) {
+                Why::Learned
+            } else if rules.is_interpreter(&p.exe_name) && !p.has_visible_window {
+                if rules.delayed_paths.contains(&lower) {
+                    Why::Record
+                } else {
+                    Why::Heuristic
+                }
             } else {
-                Level::Watch
+                return None;
             };
             Some(Candidate {
                 pid: p.pid,
@@ -119,7 +188,14 @@ pub fn find_candidates(procs: &[ProcessInfo], rules: &Rules<'_>) -> Vec<Candidat
                 exe_path: Some(path.to_string()),
                 name: p.command_line.as_deref().and_then(display_name),
                 parent_name: names.get(&p.parent_pid).map(|s| s.to_string()),
-                level,
+                level: if why == Why::Heuristic {
+                    Level::Watch
+                } else {
+                    Level::Block
+                },
+                why,
+                has_visible_window: p.has_visible_window,
+                created: p.created,
             })
         })
         .collect();
@@ -143,6 +219,7 @@ fn promote_children(cands: &mut [Candidate]) {
         for c in cands.iter_mut() {
             if c.level == Level::Watch && blocking.contains(&c.parent_pid) {
                 c.level = Level::Block;
+                c.why = Why::Child;
                 changed = true;
             }
         }
@@ -610,6 +687,7 @@ mod tests {
             exe_path: Some(path.into()),
             command_line: Some(cl.into()),
             has_visible_window: false,
+            created: None,
         }
     }
 
@@ -617,8 +695,13 @@ mod tests {
     fn candidates_are_split_into_block_and_watch() {
         let delayed: HashSet<String> =
             [r"d:\dev\mail-hub-mcp\.venv\scripts\python.exe".to_string()].into();
+        let interpreters = default_interpreters();
+        let learned = HashSet::new();
         let rules = Rules {
-            interpreters: DEFAULT_INTERPRETERS,
+            interpreters: &interpreters,
+            include: &[],
+            ignore: &[],
+            learned: &learned,
             system_root: Some(r"C:\WINDOWS"),
             self_pid: 99,
             session_id: 1,
@@ -674,18 +757,115 @@ mod tests {
             no_path,
         ];
         let found = find_candidates(&procs, &rules);
-        let summary: Vec<(u32, Level, Option<&str>, Option<&str>)> = found
+        // (pid, 段, 理由, 名前, 親の exe 名)
+        type Row<'a> = (u32, Level, Why, Option<&'a str>, Option<&'a str>);
+        let summary: Vec<Row<'_>> = found
             .iter()
-            .map(|c| (c.pid, c.level, c.name.as_deref(), c.parent_name.as_deref()))
+            .map(|c| {
+                (
+                    c.pid,
+                    c.level,
+                    c.why,
+                    c.name.as_deref(),
+                    c.parent_name.as_deref(),
+                )
+            })
             .collect();
         assert_eq!(
             summary,
             [
-                (2, Level::Block, Some("mail-hub-mcp"), Some("claude.exe")),
-                (6, Level::Block, Some("mail-hub-mcp"), Some("python.exe")),
-                (3, Level::Watch, Some("watcher"), Some("claude.exe")),
+                (
+                    2,
+                    Level::Block,
+                    Why::Record,
+                    Some("mail-hub-mcp"),
+                    Some("claude.exe")
+                ),
+                (
+                    6,
+                    Level::Block,
+                    Why::Child,
+                    Some("mail-hub-mcp"),
+                    Some("python.exe")
+                ),
+                (
+                    3,
+                    Level::Watch,
+                    Why::Heuristic,
+                    Some("watcher"),
+                    Some("claude.exe")
+                ),
             ]
         );
+    }
+
+    fn default_interpreters() -> Vec<String> {
+        DEFAULT_INTERPRETERS.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn include_ignore_and_learned() {
+        let interpreters = default_interpreters();
+        let delayed: HashSet<String> = [r"c:\n\node.exe".to_string()].into();
+        let learned: HashSet<String> =
+            [r"c:\program files (x86)\steam\bin\cef\cef.win64\steamwebhelper.exe".to_string()]
+                .into();
+        let include = [Pattern::new("my-server.exe")];
+        let ignore = [Pattern::new(r"C:\Users\*\StreamDeck\*")];
+        let rules = Rules {
+            interpreters: &interpreters,
+            include: &include,
+            ignore: &ignore,
+            learned: &learned,
+            system_root: Some(r"C:\WINDOWS"),
+            self_pid: 99,
+            session_id: 1,
+            delayed_paths: &delayed,
+        };
+        let mut windowed = proc(
+            1,
+            0,
+            "my-server.exe",
+            r"D:\s\my-server.exe",
+            "my-server.exe",
+        );
+        windowed.has_visible_window = true;
+        let mut steam = proc(
+            2,
+            0,
+            "steamwebhelper.exe",
+            r"C:\Program Files (x86)\Steam\bin\cef\cef.win64\steamwebhelper.exe",
+            "steamwebhelper.exe",
+        );
+        steam.has_visible_window = true;
+        let procs = vec![
+            windowed,
+            steam,
+            // 記録はあるが ignore に一致するので候補にしない
+            proc(
+                3,
+                0,
+                "node.exe",
+                r"C:\Users\t\StreamDeck\node.exe",
+                "node.exe plugin.js",
+            ),
+            proc(4, 0, "node.exe", r"C:\n\node.exe", "node.exe app.js"),
+        ];
+        let found: Vec<(u32, Level, Why)> = find_candidates(&procs, &rules)
+            .iter()
+            .map(|c| (c.pid, c.level, c.why))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (1, Level::Block, Why::Include),
+                (2, Level::Block, Why::Learned),
+                (4, Level::Block, Why::Record),
+            ]
+        );
+        assert!(rules.wants_details("STEAMWEBHELPER.EXE"));
+        assert!(rules.wants_details("my-server.exe"));
+        assert!(!rules.wants_details("notepad.exe"));
     }
 
     #[test]

@@ -7,10 +7,12 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod cli;
+pub mod config;
 pub mod detect;
 pub mod event;
 pub mod eventlog;
 pub mod guard;
+pub mod history;
 pub mod i18n;
 pub mod icon;
 pub mod logging;

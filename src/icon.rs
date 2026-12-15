@@ -11,6 +11,8 @@ pub struct Rgb(pub u8, pub u8, pub u8);
 pub const NORMAL: Rgb = Rgb(0x25, 0x63, 0xEB);
 /// 前回のシャットダウンに問題があった
 pub const ATTENTION: Rgb = Rgb(0xEA, 0x58, 0x0C);
+/// 一時停止中
+pub const PAUSED: Rgb = Rgb(0x6B, 0x72, 0x80);
 
 /// 1 辺あたりの細分（なめらかにするための副標本の数）
 const SUB: u32 = 4;

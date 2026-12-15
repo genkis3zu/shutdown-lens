@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 
 use crate::detect::{Candidate, Level};
+use crate::history::HistoryEntry;
 use crate::i18n::Lang;
 use crate::report::{Outcome, Report, file_name};
 use crate::time::{TimeZone, Timestamp};
@@ -252,6 +253,9 @@ fn details(report: &Report, ctx: &Context<'_>) -> Vec<(&'static str, String)> {
     if let Some(b) = report.boot_at {
         rows.push((t.label_next_boot, time(ctx, b)));
     }
+    if let Some(stage) = report.stage {
+        rows.push((lang.stage_label(), lang.stage(stage).to_string()));
+    }
     rows
 }
 
@@ -285,6 +289,17 @@ pub fn text(report: &Report, ctx: &Context<'_>) -> String {
                 hms(ctx, d.first_at),
                 mask_text(&d.path, ctx.user_profile)
             );
+        }
+    }
+    if let Some(g) = &report.guard {
+        let _ = writeln!(out, "\n## {}", lang.section_guard());
+        let _ = writeln!(
+            out,
+            "{}",
+            lang.guard_note(g.decision, g.closed_and_continued)
+        );
+        for name in &g.candidates {
+            let _ = writeln!(out, "- {}", mask_text(name, ctx.user_profile));
         }
     }
     if !report.services.is_empty() {
@@ -439,6 +454,23 @@ pub fn html(report: &Report, ctx: &Context<'_>) -> String {
                 let _ = write!(h, "<span class=\"hint\">{}</span>", e(hint));
             }
             h.push_str("</li>\n");
+        }
+        h.push_str("</ul>\n</section>\n");
+    }
+
+    if let Some(g) = &report.guard {
+        let _ = write!(
+            h,
+            "<section>\n<h2>{}</h2>\n<p>{}</p>\n<ul class=\"items\">\n",
+            e(lang.section_guard()),
+            e(lang.guard_note(g.decision, g.closed_and_continued))
+        );
+        for name in &g.candidates {
+            let _ = writeln!(
+                h,
+                "<li><span class=\"name\">{}</span></li>",
+                e(&mask_text(name, ctx.user_profile))
+            );
         }
         h.push_str("</ul>\n</section>\n");
     }
@@ -629,8 +661,9 @@ pub fn check_text(cands: &[Candidate], lang: Lang, user_profile: Option<&str>) -
                 .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "- {}  pid {}\n  {}",
+                "- {}  [{}]  pid {}\n  {}",
                 candidate_label(c, lang),
+                lang.why_tag(c.why),
                 c.pid,
                 path
             );
@@ -638,6 +671,99 @@ pub fn check_text(cands: &[Candidate], lang: Lang, user_profile: Option<&str>) -
         out.push('\n');
     }
     out
+}
+
+// ---- 履歴 ----
+
+/// 履歴の 1 行を表の値にする（日時、結果、所要、遅らせたプロセス、ShutdownLens）。
+fn history_row(e: &HistoryEntry, ctx: &Context<'_>) -> [String; 5] {
+    let lang = ctx.lang;
+    let when = e
+        .start
+        .or(e.boot)
+        .map_or_else(String::new, |ms| time(ctx, Timestamp::from_unix_millis(ms)));
+    let took = e
+        .duration_secs
+        .map(|s| lang.duration(s))
+        .unwrap_or_default();
+    let mut names: Vec<String> = Vec::new();
+    for d in &e.delayed {
+        let n = file_name(&d.path).to_string();
+        if !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    let delayed = mask_text(&names.join(", "), ctx.user_profile);
+    let guard = e
+        .guard
+        .as_ref()
+        .map(|g| {
+            lang.guard_word(g.decision, g.closed_and_continued)
+                .to_string()
+        })
+        .unwrap_or_default();
+    [
+        when,
+        lang.outcome_word(&e.outcome).to_string(),
+        took,
+        delayed,
+        guard,
+    ]
+}
+
+/// `history` コマンドの表示（新しい順）。
+pub fn history_text(entries: &[HistoryEntry], ctx: &Context<'_>) -> String {
+    let lang = ctx.lang;
+    if entries.is_empty() {
+        return format!("{}\n", lang.history_empty());
+    }
+    let mut out = String::new();
+    let cols = lang.history_columns();
+    let _ = writeln!(out, "{}", cols.join(" | "));
+    for e in entries.iter().rev() {
+        let row = history_row(e, ctx);
+        let _ = writeln!(out, "{}", row.join(" | "));
+    }
+    out
+}
+
+/// 履歴の HTML（新しい順）。
+pub fn history_html(entries: &[HistoryEntry], ctx: &Context<'_>) -> String {
+    let lang = ctx.lang;
+    let e = escape_html;
+    let mut h = String::new();
+    let _ = write!(
+        h,
+        "<!DOCTYPE html>\n<html lang=\"{}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n<style>{}\ntable {{ border-collapse: collapse; width: 100%; font-size: 14px; }}\nth, td {{ text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }}\nth {{ color: var(--muted); font-weight: 600; }}\n</style>\n</head>\n<body>\n<main>\n<p class=\"app\">ShutdownLens</p>\n<h1>{}</h1>\n",
+        lang.code(),
+        e(lang.history_title()),
+        STYLE,
+        e(lang.history_title())
+    );
+    if entries.is_empty() {
+        let _ = writeln!(h, "<p>{}</p>", e(lang.history_empty()));
+    } else {
+        h.push_str("<table>\n<tr>");
+        for c in lang.history_columns() {
+            let _ = write!(h, "<th>{}</th>", e(c));
+        }
+        h.push_str("</tr>\n");
+        for entry in entries.iter().rev() {
+            h.push_str("<tr>");
+            for v in history_row(entry, ctx) {
+                let _ = write!(h, "<td>{}</td>", e(&v));
+            }
+            h.push_str("</tr>\n");
+        }
+        h.push_str("</table>\n");
+    }
+    let _ = write!(
+        h,
+        "<footer>ShutdownLens {} — {}</footer>\n</main>\n</body>\n</html>\n",
+        e(ctx.version),
+        e(lang.texts().privacy_footer)
+    );
+    h
 }
 
 #[cfg(test)]
@@ -655,6 +781,13 @@ mod tests {
             name: name.map(str::to_string),
             parent_name: parent.map(str::to_string),
             level,
+            why: if level == Level::Block {
+                crate::detect::Why::Record
+            } else {
+                crate::detect::Why::Heuristic
+            },
+            has_visible_window: false,
+            created: None,
         }
     }
 
@@ -722,7 +855,9 @@ mod tests {
         let s = check_text(&cands, Lang::Ja, Some("C:\\Users\\taro"));
         assert!(s.starts_with("## 止める（過去 30 日"), "{s}");
         assert!(
-            s.contains("- mail-hub-mcp（python.exe）  pid 42\n  %USERPROFILE%\\x\\python.exe"),
+            s.contains(
+                "- mail-hub-mcp（python.exe）  [記録あり]  pid 42\n  %USERPROFILE%\\x\\python.exe"
+            ),
             "{s}"
         );
         assert!(s.contains("## 見張り"), "{s}");
@@ -763,6 +898,8 @@ mod tests {
             com_timeouts: Vec::new(),
             popups: Vec::new(),
             hangs: Vec::new(),
+            stage: None,
+            guard: None,
         }
     }
 

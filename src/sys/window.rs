@@ -388,3 +388,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
+
+impl WindowRef {
+    /// 別スレッドからバルーン通知を出す（Shell_NotifyIcon はどのスレッドから呼んでもよい）。
+    pub fn balloon(self, title: &str, body: &str, warning: bool) {
+        tray_balloon(HWND(self.0 as *mut core::ffi::c_void), title, body, warning);
+    }
+}

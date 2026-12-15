@@ -19,6 +19,10 @@ pub enum Command {
     },
     /// 自動起動の登録を消す
     Uninstall,
+    /// シャットダウンの履歴を表示する
+    History,
+    /// 動作環境を診断する
+    Doctor,
     Help,
     Version,
 }
@@ -43,6 +47,14 @@ pub fn parse(args: &[String]) -> Result<Command, ArgError> {
         },
         "--uninstall" => match it.next() {
             None => Ok(Command::Uninstall),
+            Some(a) => Err(ArgError::Unknown(a.clone())),
+        },
+        "history" => match it.next() {
+            None => Ok(Command::History),
+            Some(a) => Err(ArgError::Unknown(a.clone())),
+        },
+        "doctor" => match it.next() {
+            None => Ok(Command::Doctor),
             Some(a) => Err(ArgError::Unknown(a.clone())),
         },
         "--simulate" => {
@@ -92,6 +104,8 @@ mod tests {
         assert_eq!(p(&["-V"]), Ok(Command::Version));
         assert_eq!(p(&["check"]), Ok(Command::Check));
         assert_eq!(p(&["--uninstall"]), Ok(Command::Uninstall));
+        assert_eq!(p(&["history"]), Ok(Command::History));
+        assert_eq!(p(&["doctor"]), Ok(Command::Doctor));
         assert_eq!(p(&["--simulate"]), Ok(Command::Simulate { lparam: 0 }));
         assert_eq!(
             p(&["--simulate", "--critical", "--logoff"]),
@@ -117,7 +131,8 @@ mod tests {
 
     #[test]
     fn rejects_bad_args() {
-        assert_eq!(p(&["history"]), Err(ArgError::Unknown("history".into())));
+        assert_eq!(p(&["stats"]), Err(ArgError::Unknown("stats".into())));
+        assert_eq!(p(&["doctor", "-v"]), Err(ArgError::Unknown("-v".into())));
         assert_eq!(p(&["check", "-x"]), Err(ArgError::Unknown("-x".into())));
         assert_eq!(
             p(&["--simulate", "--now"]),
