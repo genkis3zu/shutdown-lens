@@ -207,7 +207,9 @@ src/
   eventlog.rs      EvtQuery で System/Application ログを読む
   time.rs          UTC の時刻と暦の計算（純粋関数）
   history.rs       history.jsonl / state.json（v0.3）
-  tray.rs          トレイアイコン、メニュー（v0.2）
+  tray.rs          常駐：トレイアイコン、メニュー、Guard、起動時の通知、自動起動、--simulate
+  icon.rs          アイコンの絵（純粋関数。build.rs も exe のアイコンを作るのに使う）
+  reports.rs       判定して HTML を保存する（CLI と常駐で共通）
   config.rs        設定の読み書き（v0.3）
   i18n.rs          文言
   paths.rs         データの置き場所
