@@ -21,6 +21,8 @@ pub enum Instance {
 }
 
 /// `SHUTDOWN_LENS_INSTANCE` の値を読む。英数字と `-` だけ、1〜32 文字。
+/// 小文字にそろえる（mutex の名前は大文字小文字を区別するが、フォルダー名は区別しないので、
+/// `Test` と `test` が別の常駐なのに同じデータを使うことのないように）。
 pub fn parse_instance(value: Option<&str>) -> Instance {
     match value {
         None => Instance::Default,
@@ -28,7 +30,7 @@ pub fn parse_instance(value: Option<&str>) -> Instance {
             if (1..=32).contains(&s.len())
                 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') =>
         {
-            Instance::Dev(s.to_string())
+            Instance::Dev(s.to_ascii_lowercase())
         }
         Some(s) => Instance::Invalid(s.to_string()),
     }
@@ -106,6 +108,8 @@ mod tests {
         assert_eq!(parse_instance(None), Instance::Default);
         assert_eq!(parse_instance(Some("t1")), Instance::Dev("t1".into()));
         assert_eq!(parse_instance(Some("a-b-3")), Instance::Dev("a-b-3".into()));
+        // 大文字小文字の違いは同じ常駐（フォルダー名は区別されないため）
+        assert_eq!(parse_instance(Some("Test")), parse_instance(Some("test")));
         // 使えない値は通常の常駐に戻さない
         for bad in ["", "test_1", "a b", "../x", "ｔ", &"x".repeat(33)] {
             assert_eq!(
