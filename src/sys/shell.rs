@@ -47,12 +47,16 @@ pub fn open_in_background(
             // SAFETY: このスレッドで初めての COM 初期化。成功したときだけ最後に解除する。
             let hr =
                 unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-            if let Err(e) = open(&path) {
-                on_error(e);
-            }
+            let result = open(&path);
             if hr.is_ok() {
                 // SAFETY: 上の CoInitializeEx が成功したときだけ呼ぶ。
                 unsafe { CoUninitialize() };
+            } else {
+                tracing::warn!("COM を初期化できない（そのまま開く）: {hr:?}");
+            }
+            // 知らせは COM を解除してから（知らせる側で何かあっても解除を飛ばさない）
+            if let Err(e) = result {
+                on_error(e);
             }
         });
     if spawned.is_err() {

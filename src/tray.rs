@@ -123,12 +123,17 @@ struct App {
     check_result: CheckSlot,
     /// 「今チェック」を始めた時刻（動いていなければ `None`）
     check_started: Option<Instant>,
+    /// 「今チェック」の実行の番号（始めるたびに 1 増やす）
+    check_gen: u64,
     /// 自動起動が有効か（メニューの表示用。レジストリは別スレッドで読み書きする）
     autostart_on: Arc<AtomicBool>,
+    /// 自動起動の読み書きを 1 つずつ行うための鍵
+    autostart_lock: Arc<Mutex<()>>,
     balloon: BalloonTarget,
 }
 
-type CheckSlot = Arc<Mutex<Option<Result<Vec<Candidate>, String>>>>;
+/// 「今チェック」の結果（実行の番号と、候補またはエラー）
+type CheckSlot = Arc<Mutex<Option<(u64, Result<Vec<Candidate>, String>)>>>;
 
 impl App {
     fn current_icon(&self) -> HICON {
@@ -161,6 +166,23 @@ impl App {
         }
     }
 
+    /// 素通しを記録して true を返す。
+    fn record_pass(&self, lparam: u32, pass: guard::Pass, start: Instant) -> bool {
+        let elapsed = start.elapsed();
+        info!(
+            "WM_QUERYENDSESSION lParam=0x{lparam:08X}: 素通し（{}）{} ms",
+            self.lang.pass_reason(&pass),
+            elapsed.as_millis()
+        );
+        LAST_QUERY.with(|l| {
+            *l.borrow_mut() = Some(LastQuery {
+                decision: Decision::Allow(pass),
+                elapsed,
+            })
+        });
+        true
+    }
+
     /// 「今チェック」を別スレッドで始める（UI スレッドを止めず、シャットダウンの問い合わせにすぐ答えるため）。
     fn check_now(&mut self, hwnd: HWND) {
         if let Some(started) = self.check_started {
@@ -176,6 +198,9 @@ impl App {
             warn!("前回の今チェックが終わらないので、やり直す");
         }
         self.check_started = Some(Instant::now());
+        // 実行ごとに番号を振る。見捨てた古い実行の結果が、新しい実行を邪魔しないように
+        self.check_gen += 1;
+        let gen_no = self.check_gen;
         let delayed = Arc::clone(&self.delayed);
         let slot = Arc::clone(&self.check_result);
         let target = WindowRef::new(hwnd);
@@ -185,8 +210,10 @@ impl App {
                 let result = std::panic::catch_unwind(|| guard::scan(&delayed))
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("panic")))
                     .map_err(|e| format!("{e:#}"));
-                if let Ok(mut s) = slot.lock() {
-                    *s = Some(result);
+                if let Ok(mut s) = slot.lock()
+                    && s.as_ref().is_none_or(|(g, _)| *g < gen_no)
+                {
+                    *s = Some((gen_no, result));
                 }
                 // 届かなくても、次の「今チェック」で結果を拾う
                 target.post(MSG_CHECK_DONE);
@@ -197,16 +224,23 @@ impl App {
         }
     }
 
+    /// いまの実行の結果が届いているか。
     fn slot_has_result(&self) -> bool {
-        self.check_result.lock().is_ok_and(|s| s.is_some())
+        self.check_result
+            .lock()
+            .is_ok_and(|s| s.as_ref().is_some_and(|(g, _)| *g == self.check_gen))
     }
 
-    /// 「今チェック」の結果を通知する。
+    /// 「今チェック」の結果を通知する。古い実行の結果なら捨てて、いまの実行を待ち続ける。
     fn show_check_result(&mut self, hwnd: HWND) {
-        self.check_started = None;
-        let Some(result) = self.check_result.lock().ok().and_then(|mut s| s.take()) else {
+        let Some((gen_no, result)) = self.check_result.lock().ok().and_then(|mut s| s.take())
+        else {
             return;
         };
+        if gen_no != self.check_gen {
+            return;
+        }
+        self.check_started = None;
         match result {
             Ok(cands) => {
                 let block: Vec<Candidate> = cands
@@ -240,7 +274,12 @@ impl App {
     /// 自動起動を切り替える。レジストリの読み書きは別スレッドで行う。
     fn toggle_autostart(&self) {
         let state = Arc::clone(&self.autostart_on);
+        let lock = Arc::clone(&self.autostart_lock);
         spawn_quietly("autostart", move || {
+            // 読んでから書くまでを 1 つずつ（続けて押されても食い違わない）
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(cmd) = autostart_command() else {
                 return;
             };
@@ -329,7 +368,11 @@ impl App {
     fn ask_autostart_once(&self) {
         let lang = self.lang;
         let state = Arc::clone(&self.autostart_on);
+        let lock = Arc::clone(&self.autostart_lock);
         spawn_quietly("autostart-ask", move || {
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(marker) = paths::data_dir().map(|d| d.join(ASKED_MARKER)) else {
                 return;
             };
@@ -374,11 +417,7 @@ impl Handler for App {
     fn query_end_session(&mut self, hwnd: HWND, lparam: u32) -> bool {
         let start = Instant::now();
         if !self.simulate && !self.icon_shown {
-            info!("WM_QUERYENDSESSION: 素通し（トレイアイコンを出せていない）");
-            let decision = Decision::Allow(guard::Pass::NoTrayIcon);
-            let elapsed = start.elapsed();
-            LAST_QUERY.with(|l| *l.borrow_mut() = Some(LastQuery { decision, elapsed }));
-            return true;
+            return self.record_pass(lparam, guard::Pass::NoTrayIcon, start);
         }
         let delayed = Arc::clone(&self.delayed);
         let fault = if self.simulate {
@@ -386,56 +425,50 @@ impl Handler for App {
         } else {
             None
         };
-        // 問い合わせを受けた時刻から 1 秒。判定も、理由文の登録も、この中で終える
+        // 問い合わせを受けた時刻から 1 秒。判定も、理由文の登録も、この中で終える。
+        // 理由文は判定スレッドで作り、UI スレッドは登録するだけにする
         let deadline = start + guard::TIME_LIMIT;
-        let mut decision = guard::evaluate(lparam, deadline, move || {
+        let lang = self.lang;
+        let decision = guard::evaluate(lparam, deadline, move || {
             if let Some(f) = fault {
                 f.apply()?;
             }
-            guard::collect(&delayed)
+            let mut findings = guard::collect(&delayed)?;
+            findings.reason = render::block_reason(&findings.to_block, lang);
+            Ok(findings)
         });
-        if matches!(decision, Decision::Block(_)) && Instant::now() >= deadline {
-            decision = Decision::Allow(guard::Pass::TimedOut);
-        }
-        let elapsed = start.elapsed();
 
-        let mut late = false;
-        let allow = match &decision {
-            Decision::Allow(pass) => {
-                info!(
-                    "WM_QUERYENDSESSION lParam=0x{lparam:08X}: 素通し（{}）{} ms",
-                    self.lang.pass_reason(pass),
-                    elapsed.as_millis()
-                );
-                true
+        match decision {
+            Decision::Allow(pass) => self.record_pass(lparam, pass, start),
+            Decision::Block { .. } if Instant::now() >= deadline => {
+                self.record_pass(lparam, guard::Pass::TimedOut, start)
             }
-            Decision::Block(cands) => {
-                let reason = render::block_reason(cands, self.lang);
-                let set = window::block_reason_set(hwnd, &reason);
-                if set && Instant::now() >= deadline {
-                    // 登録までに期限を過ぎたら、取り消して素通し
-                    window::block_reason_clear(hwnd);
-                    info!("WM_QUERYENDSESSION: 理由文の登録で期限を過ぎたので素通し");
-                    late = true;
-                    true
-                } else if set {
-                    info!(
-                        "WM_QUERYENDSESSION: 止めた（{reason}）{} ms",
-                        elapsed.as_millis()
-                    );
-                    self.blocked = Some(cands.clone());
-                    false
-                } else {
+            Decision::Block { candidates, reason } => {
+                if !window::block_reason_set(hwnd, &reason) {
                     warn!("理由文を設定できないので素通し");
-                    true
+                    return self.record_pass(
+                        lparam,
+                        guard::Pass::Failed("ShutdownBlockReasonCreate".into()),
+                        start,
+                    );
                 }
+                info!("WM_QUERYENDSESSION: 止める（{reason}）");
+                self.blocked = Some(candidates.clone());
+                LAST_QUERY.with(|l| {
+                    *l.borrow_mut() = Some(LastQuery {
+                        decision: Decision::Block { candidates, reason },
+                        elapsed: start.elapsed(),
+                    })
+                });
+                // FALSE を返す直前にもう一度期限を確かめる。過ぎていたら取り消して素通し
+                if Instant::now() >= deadline {
+                    window::block_reason_clear(hwnd);
+                    self.blocked = None;
+                    return self.record_pass(lparam, guard::Pass::TimedOut, start);
+                }
+                false
             }
-        };
-        if late {
-            decision = Decision::Allow(guard::Pass::TimedOut);
         }
-        LAST_QUERY.with(|l| *l.borrow_mut() = Some(LastQuery { decision, elapsed }));
-        allow
     }
 
     fn end_session(&mut self, hwnd: HWND, ending: bool) {
@@ -559,7 +592,9 @@ pub fn run(lang: Lang, version: &'static str) -> Result<()> {
         icon_shown: false,
         check_result: CheckSlot::default(),
         check_started: None,
+        check_gen: 0,
         autostart_on: Arc::new(AtomicBool::new(autostart_now)),
+        autostart_lock: Arc::default(),
         balloon: BalloonTarget::None,
     };
     window::create(CLASS_RESIDENT, Box::new(app))?;
@@ -600,7 +635,9 @@ pub fn simulate(lang: Lang, version: &'static str, lparam: u32) -> Result<Simula
         icon_shown: false,
         check_result: CheckSlot::default(),
         check_started: None,
+        check_gen: 0,
         autostart_on: Arc::new(AtomicBool::new(autostart_now)),
+        autostart_lock: Arc::default(),
         balloon: BalloonTarget::None,
     };
     let hwnd = window::create(CLASS_SIMULATE, Box::new(app))?;

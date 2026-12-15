@@ -108,11 +108,26 @@ impl NonBlocking {
     /// ここまでに渡したログが書き終わるのを、最大 `timeout` だけ待つ。書き終わったら true。
     /// 終了するときに使う（シャットダウンの問い合わせへの応答では呼ばない）。
     pub fn flush_wait(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
         let (ack_tx, ack_rx) = sync_channel(1);
-        if self.0.try_send(Msg::Flush(ack_tx)).is_err() {
-            return false;
+        let mut request = Msg::Flush(ack_tx);
+        // 満杯なら空くまで少しずつ待つ（期限まで）
+        loop {
+            match self.0.try_send(request) {
+                Ok(()) => break,
+                Err(TrySendError::Full(back)) => {
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    request = back;
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
         }
-        ack_rx.recv_timeout(timeout).is_ok()
+        ack_rx
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .is_ok()
     }
 }
 

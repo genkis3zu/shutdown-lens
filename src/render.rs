@@ -45,6 +45,8 @@ pub fn mask_text(text: &str, profile: Option<&str>) -> String {
 }
 
 fn replace_profile(s: &str, profile: &str) -> String {
+    // 親フォルダー（`C:\Users\` や `D:\Profiles\`）までの長さ。名前の部分だけを伏せるのに使う
+    let parent_len = profile.rfind(['\\', '/']).map(|p| p + 1);
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < s.len() {
@@ -53,11 +55,29 @@ fn replace_profile(s: &str, profile: &str) -> String {
             && s.is_char_boundary(i)
             && s.is_char_boundary(end)
             && s[i..end].eq_ignore_ascii_case(profile)
-            && s[end..].chars().next().is_none_or(ends_path_element)
         {
-            out.push_str("%USERPROFILE%");
-            i = end;
-            continue;
+            match s[end..].chars().next() {
+                None => {
+                    out.push_str("%USERPROFILE%");
+                    i = end;
+                    continue;
+                }
+                Some(c) if ends_path_element(c) => {
+                    out.push_str("%USERPROFILE%");
+                    i = end;
+                    continue;
+                }
+                Some(_) => {
+                    // 自分の名前で始まる別の名前（`taro yamada`）か、名前の後ろに文が続いている。
+                    // どちらか分からないので、次の区切りまでの要素ごと伏せる
+                    if let Some(pl) = parent_len {
+                        out.push_str(&s[i..i + pl]);
+                        out.push_str(MASKED_USER);
+                        i = end + s[end..].find(ends_path_element).unwrap_or(s.len() - end);
+                        continue;
+                    }
+                }
+            }
         }
         let ch = s[i..].chars().next().unwrap_or_default();
         out.push(ch);
@@ -813,6 +833,19 @@ mod tests {
         assert_eq!(m("C:\\Users\\hanako を開けません"), "C:\\Users\\<user>");
         // 自分のパスの直後が区切りなら置き換える
         assert_eq!(m("\"C:\\Users\\taro\" x"), "\"%USERPROFILE%\" x");
+    }
+
+    /// Codex の 3 回目のレビューで見つかった伏せ漏れ（プロファイルが C:\Users 以外にある）
+    #[test]
+    fn masks_profile_outside_users_folder() {
+        let p = Some("D:\\Profiles\\taro");
+        let m = |s: &str| mask_text(s, p);
+        assert_eq!(m("D:\\Profiles\\taro を開けません"), "D:\\Profiles\\<user>");
+        assert_eq!(m("D:\\Profiles\\taro yamada\\x"), "D:\\Profiles\\<user>\\x");
+        assert_eq!(m("D:\\Profiles\\taro\\x"), "%USERPROFILE%\\x");
+        assert_eq!(m("D:\\Profiles\\TARO"), "%USERPROFILE%");
+        // 区切りのないプロファイル（異常な値）でも落ちない
+        assert_eq!(mask_text("taro x", Some("taro")), "taro x");
     }
 
     #[test]

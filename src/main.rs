@@ -98,7 +98,9 @@ fn simulate_command(lang: Lang, lparam: u32) -> Result<()> {
                 lang.simulate_detail(lang.label_pass_reason(), &lang.pass_reason(pass))
             );
         }
-        Some(Decision::Block(cands)) => {
+        Some(Decision::Block {
+            candidates: cands, ..
+        }) => {
             for (label, n) in render::unique_labels(cands, lang) {
                 let suffix = if n > 1 {
                     format!(" ×{n}")

@@ -33,6 +33,8 @@ pub struct Findings {
     pub to_block: Vec<Candidate>,
     /// 直近の 1074 が Windows Update によるもの
     pub by_windows_update: bool,
+    /// 止めるときの理由文。UI スレッドの仕事を減らすため、判定スレッドで作る（`collect` は空のまま返す）
+    pub reason: String,
 }
 
 /// 素通しした理由。
@@ -53,7 +55,11 @@ pub enum Pass {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Allow(Pass),
-    Block(Vec<Candidate>),
+    Block {
+        candidates: Vec<Candidate>,
+        /// 理由文（判定スレッドで作ったもの）
+        reason: String,
+    },
 }
 
 /// lParam だけで素通しが決まる場合。
@@ -75,7 +81,10 @@ pub fn decide(findings: Findings) -> Decision {
     } else if findings.to_block.is_empty() {
         Decision::Allow(Pass::NothingToBlock)
     } else {
-        Decision::Block(findings.to_block)
+        Decision::Block {
+            candidates: findings.to_block,
+            reason: findings.reason,
+        }
     }
 }
 
@@ -135,6 +144,7 @@ pub fn collect(delayed: &HashSet<String>) -> anyhow::Result<Findings> {
         return Ok(Findings {
             to_block,
             by_windows_update: false,
+            reason: String::new(),
         });
     }
     // 止める候補があるときだけ、Windows Update による再起動かを確かめる
@@ -146,6 +156,7 @@ pub fn collect(delayed: &HashSet<String>) -> anyhow::Result<Findings> {
     Ok(Findings {
         to_block,
         by_windows_update,
+        reason: String::new(),
     })
 }
 
@@ -173,6 +184,7 @@ mod tests {
         Findings {
             to_block: names.iter().map(|n| candidate(n)).collect(),
             by_windows_update: update,
+            reason: names.join(","),
         }
     }
 
@@ -202,7 +214,10 @@ mod tests {
     fn blocks_only_when_there_is_something_to_block() {
         assert_eq!(
             evaluate(0, soon(), || Ok(found(&["mail-hub-mcp"], false))),
-            Decision::Block(vec![candidate("mail-hub-mcp")])
+            Decision::Block {
+                candidates: vec![candidate("mail-hub-mcp")],
+                reason: "mail-hub-mcp".into()
+            }
         );
         assert_eq!(
             evaluate(0, soon(), || Ok(found(&[], false))),
