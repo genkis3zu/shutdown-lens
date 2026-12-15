@@ -5,6 +5,8 @@ edition = "2024"
 rust-version = "1.88"
 description = "Windows のシャットダウンが止まる原因を、止まる前に名前で知らせ、止まった後にレポートする"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/genkis3zu/shutdown-lens"
+readme = "README.md"
 publish = false
 
 [dependencies]
