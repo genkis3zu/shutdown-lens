@@ -73,11 +73,12 @@ pub fn resident_window_title() -> Result<String> {
 pub const RESIDENT_CLASS: &str = CLASS_RESIDENT;
 
 /// 入れ替えで終了を頼んだ相手。
+/// 同時に起動して、続けて入れ替えたときは複数になる。
 struct Replaced {
-    pid: u32,
-    /// 版（0.3 以前なら `None`）
+    /// 最初に終了を頼んだ常駐の版（0.3 以前なら `None`）
     version: Option<String>,
-    exe: Option<String>,
+    /// 終了を頼んだ常駐の exe（自動起動の登録を移すかの判断に使う）
+    exes: Vec<String>,
 }
 
 /// 起動したときの、常駐の始め方。
@@ -110,7 +111,8 @@ fn is_resident_process(pid: u32) -> bool {
 }
 
 /// すでに常駐が動いていれば、版を比べて入れ替えるか譲る（SPEC 4.8）。
-/// 待っている間に別の版が入れ替わったら、その相手とも比べ直す。全体で最大 15 秒。
+/// 待っている間に別の版が入れ替わったら、その相手とも比べ直す。全体でおよそ 15 秒
+/// （期限の直前に版を問い合わせたときは、その 2 秒だけ延びうる）。
 fn start_instance(names: &InstanceNames, ours: u32) -> Start {
     let acquire = || sys::single_instance::acquire(&names.mutex);
     if let Some(l) = acquire() {
@@ -120,6 +122,8 @@ fn start_instance(names: &InstanceNames, ours: u32) -> Start {
     let find_deadline = started + FIND_RESIDENT_WAIT;
     let deadline = started + FIND_RESIDENT_WAIT + QUERY_VERSION_TIMEOUT + REPLACE_WAIT;
     let mut asked: Option<Replaced> = None;
+    // 終了を頼んで、終わるのを待っている相手
+    let mut waiting: Option<u32> = None;
     loop {
         if let Some(l) = acquire() {
             return match asked {
@@ -136,7 +140,7 @@ fn start_instance(names: &InstanceNames, ours: u32) -> Start {
         let (resident, pid) = match found.map(|r| (r, r.pid())) {
             // 向こうが起動の途中ならウィンドウがまだない。終了を頼んだ後なら、終わるのを待つ
             None | Some((_, None)) => {
-                if asked.is_none() && now >= find_deadline {
+                if waiting.is_none() && now >= find_deadline {
                     info!("常駐が動いているが、そのウィンドウが見つからないので終了");
                     return Start::Quit;
                 }
@@ -146,7 +150,7 @@ fn start_instance(names: &InstanceNames, ours: u32) -> Start {
             Some((r, Some(pid))) => (r, pid),
         };
         // 終了を頼んだ相手がまだ動いている
-        if asked.as_ref().is_some_and(|a| a.pid == pid) {
+        if waiting == Some(pid) {
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
@@ -176,14 +180,6 @@ fn start_instance(names: &InstanceNames, ours: u32) -> Start {
                     "同じか新しい版（{}）が動いているので終了",
                     their.as_deref().unwrap_or("?")
                 );
-                // 自分が終了を頼んだ古い常駐の自動起動の登録は、残った常駐の exe に移す
-                // （同時に起動した新しい版が先に常駐したとき、移し替えが抜けないように）
-                if !names.dev
-                    && let Some(a) = &asked
-                    && let Some(winner) = sys::process::exe_path(pid)
-                {
-                    move_autostart(a.exe.as_deref(), &format!("\"{winner}\""));
-                }
                 if !resident.tell_another_started(ours) {
                     warn!("動いている常駐に知らせられない");
                 }
@@ -206,11 +202,16 @@ fn start_instance(names: &InstanceNames, ours: u32) -> Start {
                     warn!("古い常駐に終了を頼めないので終了");
                     return Start::Quit;
                 }
-                asked = Some(Replaced {
-                    pid,
-                    version: their,
-                    exe,
-                });
+                waiting = Some(pid);
+                match &mut asked {
+                    Some(r) => r.exes.extend(exe),
+                    None => {
+                        asked = Some(Replaced {
+                            version: their,
+                            exes: exe.into_iter().collect(),
+                        })
+                    }
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -1367,18 +1368,16 @@ fn autostart_enabled(cmd: &str) -> bool {
     sys::autostart::get().is_some_and(|v| status::same_command(&v, cmd))
 }
 
-/// 入れ替えた古い常駐の exe（`old_exe`）が自動起動に登録されていたら、`new_command`（引用符付きの exe）に
-/// 登録し直す。移したら true。登録が別の exe を指していれば触らない。
-fn move_autostart(old_exe: Option<&str>, new_command: &str) -> bool {
-    let Some(old) = old_exe else {
-        return false;
-    };
+/// 入れ替えた古い常駐の exe（`old_exes` のどれか）が自動起動に登録されていたら、`new_command`
+/// （引用符付きのこの exe）に登録し直す。移したら true。登録が別の exe を指していれば触らない。
+fn move_autostart(old_exes: &[String], new_command: &str) -> bool {
     let Some(registered) = sys::autostart::get() else {
         return false;
     };
-    if !status::same_command(&registered, &format!("\"{old}\""))
-        || status::same_command(&registered, new_command)
-    {
+    let was_old = old_exes
+        .iter()
+        .any(|old| status::same_command(&registered, &format!("\"{old}\"")));
+    if !was_old || status::same_command(&registered, new_command) {
         return false;
     }
     match sys::autostart::set(new_command) {
@@ -1415,8 +1414,8 @@ pub fn run(lang: Lang, version: &'static str) -> Result<()> {
     app.dev_instance = names.dev;
     if let Some(old) = replaced {
         // 古い常駐の exe が自動起動に登録されていたら、この exe に移す（次のログオンで古い版に戻らないように）
-        let moved = !names.dev
-            && autostart_command().is_some_and(|ours| move_autostart(old.exe.as_deref(), &ours));
+        let moved =
+            !names.dev && autostart_command().is_some_and(|ours| move_autostart(&old.exes, &ours));
         app.startup_notices
             .push(lang.replaced(old.version.as_deref(), version, moved));
     }
