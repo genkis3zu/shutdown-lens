@@ -7,9 +7,15 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+// アイコンの絵は本体と同じ関数で描く
+#[path = "src/icon.rs"]
+#[allow(dead_code)]
+mod icon;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=res/shutdown-lens.exe.manifest");
+    println!("cargo:rerun-if-changed=src/icon.rs");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
@@ -22,11 +28,20 @@ fn main() {
     let manifest = manifest_dir.join("res").join("shutdown-lens.exe.manifest");
     let manifest = rc_string(&manifest.to_string_lossy());
 
-    // RT_MANIFEST = 24, CREATEPROCESS_MANIFEST_RESOURCE_ID = 1, VS_VERSION_INFO = 1
+    let ico_path = out_dir.join("shutdown-lens.ico");
+    fs::write(
+        &ico_path,
+        icon::ico_file(&[16, 20, 24, 32, 40, 48, 64], icon::NORMAL),
+    )
+    .expect("write .ico");
+    let ico = rc_string(&ico_path.to_string_lossy());
+
+    // RT_MANIFEST = 24, CREATEPROCESS_MANIFEST_RESOURCE_ID = 1, VS_VERSION_INFO = 1。アイコンは ID 1（エクスプローラーは最初のアイコンを使う）
     // winver.h を include すると SDK の include パスが必要になるので、定数は数値で書く。
     let rc = format!(
         r#"#pragma code_page(65001)
 1 24 "{manifest}"
+1 ICON "{ico}"
 
 1 VERSIONINFO
 FILEVERSION {major},{minor},{patch},0

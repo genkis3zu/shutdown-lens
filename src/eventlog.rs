@@ -5,8 +5,9 @@
 use tracing::warn;
 
 use crate::event::{Event, parse_event};
-use crate::report::source::{APP_HANG, APPLICATION_IDS, SYSTEM_IDS};
+use crate::report::source::{APP_HANG, APPLICATION_IDS, SHUTDOWN_INITIATED, SYSTEM_IDS, USER32};
 use crate::sys;
+use crate::sys::evt::Order;
 
 /// 何日前まで読むか。前回の起動（6005）が入る長さにする。
 pub const DEFAULT_DAYS: u32 = 30;
@@ -51,13 +52,37 @@ pub fn read_recent(days: u32) -> Result<Vec<Event>, ReadError> {
     let mut events = Vec::new();
     collect(
         &mut events,
-        sys::evt::query_xml("System", &system_query(days))?,
+        sys::evt::query_xml(
+            "System",
+            &system_query(days),
+            Order::OldestFirst,
+            usize::MAX,
+        )?,
     );
-    match sys::evt::query_xml("Application", &application_query(days)) {
+    match sys::evt::query_xml(
+        "Application",
+        &application_query(days),
+        Order::OldestFirst,
+        usize::MAX,
+    ) {
         Ok(xmls) => collect(&mut events, xmls),
         Err(e) => warn!("Application ログを読めない: {e}"),
     }
     Ok(events)
+}
+
+/// 直近 `within_ms` ミリ秒の 1074（シャットダウン開始）のうち、いちばん新しいもの。
+/// Guard が Windows Update による再起動かどうかを見るのに使う（1 秒の制限内で呼ぶので 1 件だけ読む）。
+pub fn latest_shutdown_start(within_ms: u64) -> Result<Option<Event>, ReadError> {
+    let query = latest_start_query(within_ms);
+    let xmls = sys::evt::query_xml("System", &query, Order::NewestFirst, 1)?;
+    Ok(xmls.first().and_then(|x| parse_event(x).ok()))
+}
+
+fn latest_start_query(within_ms: u64) -> String {
+    format!(
+        "*[System[Provider[@Name='{USER32}'] and (EventID={SHUTDOWN_INITIATED}) and TimeCreated[timediff(@SystemTime) <= {within_ms}]]]"
+    )
 }
 
 fn collect(out: &mut Vec<Event>, xmls: Vec<String>) {
@@ -87,6 +112,10 @@ mod tests {
         assert_eq!(
             application_query(1),
             "*[System[Provider[@Name='Application Hang'] and (EventID=1002) and TimeCreated[timediff(@SystemTime) <= 86400000]]]"
+        );
+        assert_eq!(
+            latest_start_query(120_000),
+            "*[System[Provider[@Name='User32'] and (EventID=1074) and TimeCreated[timediff(@SystemTime) <= 120000]]]"
         );
     }
 }

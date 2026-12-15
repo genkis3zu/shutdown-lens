@@ -114,6 +114,15 @@ const EN: Texts = Texts {
     notify_open_hint: "Click to open the report",
 };
 
+/// 日本語の文に英数字の語をつなぐとき、語が英数字で終わっていれば後ろに空白を入れる
+/// （「python.exe ほか」「mail-hub-mcp（python.exe）ほか」）。
+fn ja_space_after(word: &str) -> String {
+    match word.chars().last() {
+        Some(c) if c.is_ascii() => format!("{word} "),
+        _ => word.to_string(),
+    }
+}
+
 impl Lang {
     pub fn texts(self) -> &'static Texts {
         match self {
@@ -229,7 +238,7 @@ impl Lang {
     pub fn and_more(self, first: &str, rest: usize) -> String {
         match (self, rest) {
             (_, 0) => first.to_string(),
-            (Lang::Ja, n) => format!("{first} ほか {n} 件"),
+            (Lang::Ja, n) => format!("{}ほか {n} 件", ja_space_after(first)),
             (Lang::En, 1) => format!("{first} and 1 other"),
             (Lang::En, n) => format!("{first} and {n} others"),
         }
@@ -265,13 +274,17 @@ impl Lang {
         match self {
             Lang::Ja => format!(
                 "ShutdownLens {version}
-Windows のシャットダウン・再起動が止まった／遅かったときに、原因の候補をレポートします。
+Windows のシャットダウン・再起動が止まりそうなときに名前で知らせ、止まった後にはレポートします。
 
 使い方:
-  shutdown-lens                 起動時の動作。前回のシャットダウンに問題があれば通知します
+  shutdown-lens                 常駐する（トレイ）。前回のシャットダウンに問題があれば通知します
   shutdown-lens report          前回のシャットダウンのレポートを表示し、HTML を保存します
       --open                    HTML をブラウザーで開く
       --out <ファイル>          HTML の保存先を指定する
+  shutdown-lens check           今シャットダウンしたら止めるプロセスを一覧にします
+  shutdown-lens --simulate      シャットダウンの問い合わせを自分に送り、止めるかを確かめます
+      --critical / --logoff     問い合わせの種類を変える
+  shutdown-lens --uninstall     Windows の起動時の自動開始を解除します
   shutdown-lens --help          この説明
   shutdown-lens --version       版を表示
 
@@ -280,13 +293,17 @@ Windows のシャットダウン・再起動が止まった／遅かったとき
             ),
             Lang::En => format!(
                 "ShutdownLens {version}
-Reports the likely cause when a Windows shutdown or restart got stuck or was slow.
+Names what is about to block a Windows shutdown or restart, and reports what happened afterwards.
 
 Usage:
-  shutdown-lens                 Startup mode. Notifies you if the last shutdown had a problem
+  shutdown-lens                 Runs in the tray. Notifies you if the last shutdown had a problem
   shutdown-lens report          Shows a report of the last shutdown and saves it as HTML
       --open                    Open the HTML in your browser
       --out <file>              Save the HTML to this file
+  shutdown-lens check           Lists the processes that would hold a shutdown now
+  shutdown-lens --simulate      Sends a shutdown query to itself and shows whether it would hold
+      --critical / --logoff     Change the kind of query
+  shutdown-lens --uninstall     Removes ShutdownLens from Windows startup
   shutdown-lens --help          Show this help
   shutdown-lens --version       Show the version
 
@@ -328,6 +345,217 @@ Data folder: %LOCALAPPDATA%\\ShutdownLens (no network access)
         match self {
             Lang::Ja => "%LOCALAPPDATA% が見つからず、レポートの保存先を決められません",
             Lang::En => "%LOCALAPPDATA% is not set, so there is nowhere to save the report",
+        }
+    }
+
+    // ---- プロセスの呼び名と Guard ----
+
+    /// 「mail-hub-mcp（python.exe）」「python.exe（親: claude.exe）」
+    pub fn process_label(self, name: Option<&str>, exe: &str, parent: Option<&str>) -> String {
+        match (self, name, parent) {
+            (Lang::Ja, Some(n), _) => format!("{n}（{exe}）"),
+            (Lang::Ja, None, Some(p)) => format!("{exe}（親: {p}）"),
+            (Lang::En, Some(n), _) => format!("{n} ({exe})"),
+            (Lang::En, None, Some(p)) => format!("{exe} (parent: {p})"),
+            (_, None, None) => exe.to_string(),
+        }
+    }
+
+    /// Windows 標準の「シャットダウンを妨げています」画面に出す理由文。
+    pub fn block_reason(self, names: &str) -> String {
+        match self {
+            Lang::Ja => format!(
+                "{}が残っています。キャンセルして閉じてから、もう一度シャットダウンしてください",
+                ja_space_after(names)
+            ),
+            Lang::En => format!("{names} still running. Cancel, close it, then shut down again"),
+        }
+    }
+
+    pub fn blocked_title(self) -> &'static str {
+        match self {
+            Lang::Ja => "シャットダウンを止めました",
+            Lang::En => "Shutdown was held",
+        }
+    }
+
+    pub fn blocked_body(self, names: &str) -> String {
+        match self {
+            Lang::Ja => format!(
+                "{}が動いていました。閉じてから、もう一度シャットダウンしてください。",
+                ja_space_after(names)
+            ),
+            Lang::En => format!("{names} was running. Close it, then shut down again."),
+        }
+    }
+
+    pub fn check_title(self, blocking: bool) -> &'static str {
+        match (self, blocking) {
+            (Lang::Ja, true) => "今シャットダウンすると止めます",
+            (Lang::Ja, false) => "今シャットダウンしても止めません",
+            (Lang::En, true) => "Shutting down now would be held",
+            (Lang::En, false) => "Shutting down now would not be held",
+        }
+    }
+
+    /// 「今チェック」の通知の本文。
+    pub fn check_body(self, blocking: Option<&str>, watch: usize) -> String {
+        let first = match (self, blocking) {
+            (Lang::Ja, Some(n)) => format!("{n}（過去にシャットダウンを遅らせた記録あり）\n"),
+            (Lang::En, Some(n)) => format!("{n} (has delayed shutdown before)\n"),
+            (_, None) => String::new(),
+        };
+        match self {
+            Lang::Ja => format!("{first}ウィンドウのない常駐プロセス（記録なし）: {watch} 件"),
+            Lang::En => format!("{first}Windowless background processes (no record): {watch}"),
+        }
+    }
+
+    pub fn check_heading(self, blocking: bool) -> &'static str {
+        match (self, blocking) {
+            (Lang::Ja, true) => "止める（過去 30 日にシャットダウンを遅らせた記録あり）",
+            (Lang::Ja, false) => {
+                "見張り（ウィンドウのないインタープリター。記録がないので止めない）"
+            }
+            (Lang::En, true) => "Hold (delayed shutdown in the last 30 days)",
+            (Lang::En, false) => "Watch (windowless interpreters with no record; not held)",
+        }
+    }
+
+    pub fn none_found(self) -> &'static str {
+        match self {
+            Lang::Ja => "なし",
+            Lang::En => "None",
+        }
+    }
+
+    /// Guard が素通しした理由（ログと --simulate の表示用）。
+    pub fn pass_reason(self, pass: &crate::guard::Pass) -> String {
+        use crate::guard::Pass;
+        match (self, pass) {
+            (Lang::Ja, Pass::Critical) => {
+                "止めてはいけないシャットダウン（ENDSESSION_CRITICAL）".into()
+            }
+            (Lang::Ja, Pass::Logoff) => "サインアウト（ENDSESSION_LOGOFF）".into(),
+            (Lang::Ja, Pass::CloseApp) => "アプリを閉じる要求（ENDSESSION_CLOSEAPP）".into(),
+            (Lang::Ja, Pass::WindowsUpdate) => "Windows Update による再起動".into(),
+            (Lang::Ja, Pass::NothingToBlock) => "止める対象なし".into(),
+            (Lang::Ja, Pass::TimedOut) => "時間切れ".into(),
+            (Lang::Ja, Pass::Failed(m)) => format!("エラー（{m}）"),
+            (Lang::Ja, Pass::Panicked) => "判定処理の panic".into(),
+            (Lang::En, Pass::Critical) => "critical shutdown (ENDSESSION_CRITICAL)".into(),
+            (Lang::En, Pass::Logoff) => "sign-out (ENDSESSION_LOGOFF)".into(),
+            (Lang::En, Pass::CloseApp) => "close-app request (ENDSESSION_CLOSEAPP)".into(),
+            (Lang::En, Pass::WindowsUpdate) => "restart by Windows Update".into(),
+            (Lang::En, Pass::NothingToBlock) => "nothing to hold".into(),
+            (Lang::En, Pass::TimedOut) => "timed out".into(),
+            (Lang::En, Pass::Failed(m)) => format!("error ({m})"),
+            (Lang::En, Pass::Panicked) => "detection panicked".into(),
+        }
+    }
+
+    pub fn simulate_result(self, allowed: bool, lparam: u32, ms: u128) -> String {
+        match (self, allowed) {
+            (Lang::Ja, true) => {
+                format!("WM_QUERYENDSESSION（lParam=0x{lparam:08X}）→ 素通し（TRUE）  {ms} ms")
+            }
+            (Lang::Ja, false) => {
+                format!("WM_QUERYENDSESSION（lParam=0x{lparam:08X}）→ 止める（FALSE）  {ms} ms")
+            }
+            (Lang::En, true) => {
+                format!("WM_QUERYENDSESSION (lParam=0x{lparam:08X}) -> allowed (TRUE)  {ms} ms")
+            }
+            (Lang::En, false) => {
+                format!("WM_QUERYENDSESSION (lParam=0x{lparam:08X}) -> held (FALSE)  {ms} ms")
+            }
+        }
+    }
+
+    pub fn simulate_detail(self, label: &str, value: &str) -> String {
+        match self {
+            Lang::Ja => format!("  {label}: {value}"),
+            Lang::En => format!("  {label}: {value}"),
+        }
+    }
+
+    pub fn label_reason_text(self) -> &'static str {
+        match self {
+            Lang::Ja => "理由文",
+            Lang::En => "Reason text",
+        }
+    }
+
+    pub fn label_pass_reason(self) -> &'static str {
+        match self {
+            Lang::Ja => "素通しの理由",
+            Lang::En => "Allowed because",
+        }
+    }
+
+    // ---- トレイ ----
+
+    pub fn tray_tip(self, attention: Option<&str>) -> String {
+        match (self, attention) {
+            (Lang::Ja, None) => "ShutdownLens — 監視中".into(),
+            (Lang::En, None) => "ShutdownLens — watching".into(),
+            (_, Some(h)) => format!("ShutdownLens — {h}"),
+        }
+    }
+
+    pub fn menu_status(self, version: &str, watched: usize) -> String {
+        match self {
+            Lang::Ja => format!("ShutdownLens {version} — 監視中（記録のある exe {watched} 件）"),
+            Lang::En => format!("ShutdownLens {version} — watching ({watched} exe with a record)"),
+        }
+    }
+
+    pub fn menu_check(self) -> &'static str {
+        match self {
+            Lang::Ja => "今シャットダウンしたら止まる？",
+            Lang::En => "Would shutting down now be held?",
+        }
+    }
+
+    pub fn menu_report(self) -> &'static str {
+        match self {
+            Lang::Ja => "前回のレポートを開く",
+            Lang::En => "Open the last report",
+        }
+    }
+
+    pub fn menu_autostart(self) -> &'static str {
+        match self {
+            Lang::Ja => "Windows の起動時に開始する",
+            Lang::En => "Start when Windows starts",
+        }
+    }
+
+    pub fn menu_exit(self) -> &'static str {
+        match self {
+            Lang::Ja => "終了",
+            Lang::En => "Exit",
+        }
+    }
+
+    pub fn autostart_question(self) -> &'static str {
+        match self {
+            Lang::Ja => {
+                "ShutdownLens を Windows の起動時に自動で開始しますか？\n\n開始しておくと、シャットダウンが止まりそうなときに知らせ、止まった後には次の起動時にレポートします。トレイのメニューからいつでも切り替えられます。"
+            }
+            Lang::En => {
+                "Start ShutdownLens automatically when Windows starts?\n\nIt then warns you before a shutdown gets stuck and reports what happened at the next start. You can change this any time from the tray menu."
+            }
+        }
+    }
+
+    pub fn uninstall_done(self) -> &'static str {
+        match self {
+            Lang::Ja => {
+                "Windows の起動時の自動開始を解除しました。\n完全に消すには、動いている ShutdownLens をトレイの「終了」で止めてから、exe と %LOCALAPPDATA%\\ShutdownLens を削除してください。"
+            }
+            Lang::En => {
+                "Removed ShutdownLens from Windows startup.\nTo remove it completely, exit it from the tray menu, then delete the exe and %LOCALAPPDATA%\\ShutdownLens."
+            }
         }
     }
 }

@@ -2,7 +2,8 @@
 
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS};
 use windows::Win32::System::EventLog::{
-    EVT_HANDLE, EvtClose, EvtNext, EvtQuery, EvtQueryChannelPath, EvtRender, EvtRenderEventXml,
+    EVT_HANDLE, EvtClose, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryReverseDirection,
+    EvtRender, EvtRenderEventXml,
 };
 use windows::core::{HRESULT, HSTRING};
 
@@ -27,12 +28,29 @@ fn is(e: &windows::core::Error, code: windows::Win32::Foundation::WIN32_ERROR) -
     e.code() == HRESULT::from_components(1, FACILITY_WIN32, code.0 & 0xFFFF)
 }
 
-/// `channel`（`System` など）に XPath `query` を投げ、該当するイベントを古い順に XML で返す。
-pub fn query_xml(channel: &str, query: &str) -> windows::core::Result<Vec<String>> {
+/// 読む順と件数。
+#[derive(Debug, Clone, Copy)]
+pub enum Order {
+    OldestFirst,
+    NewestFirst,
+}
+
+/// `channel`（`System` など）に XPath `query` を投げ、該当するイベントを XML で返す。
+/// `max` 件に達したらそこで止める。
+pub fn query_xml(
+    channel: &str,
+    query: &str,
+    order: Order,
+    max: usize,
+) -> windows::core::Result<Vec<String>> {
     let channel = HSTRING::from(channel);
     let query = HSTRING::from(query);
+    let flags = match order {
+        Order::OldestFirst => EvtQueryChannelPath.0,
+        Order::NewestFirst => EvtQueryChannelPath.0 | EvtQueryReverseDirection.0,
+    };
     // SAFETY: 文字列は NUL 終端で呼び出しの間は生きている。session は None（ローカル）。
-    let results = Handle(unsafe { EvtQuery(None, &channel, &query, EvtQueryChannelPath.0) }?);
+    let results = Handle(unsafe { EvtQuery(None, &channel, &query, flags) }?);
 
     let mut out = Vec::new();
     let mut batch = [0isize; BATCH];
@@ -51,6 +69,9 @@ pub fn query_xml(channel: &str, query: &str) -> windows::core::Result<Vec<String
             .map(|&h| Handle(EVT_HANDLE(h)))
             .collect();
         for h in &handles {
+            if out.len() >= max {
+                return Ok(out);
+            }
             out.push(render_xml(&h.0)?);
         }
     }

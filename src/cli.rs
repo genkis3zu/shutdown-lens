@@ -4,13 +4,21 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// 引数なし。ログオン時の動作：判定して、問題があれば通知する
+    /// 引数なし。常駐する（トレイ・Guard・起動時の通知）
     Startup,
     /// 前回のシャットダウンのレポートを表示し、HTML を保存する
     Report {
         open: bool,
         out: Option<PathBuf>,
     },
+    /// 今シャットダウンしたら止めるプロセスを一覧にする
+    Check,
+    /// 自分のウィンドウに WM_QUERYENDSESSION を送って Guard を確かめる（lParam を指定）
+    Simulate {
+        lparam: u32,
+    },
+    /// 自動起動の登録を消す
+    Uninstall,
     Help,
     Version,
 }
@@ -29,6 +37,25 @@ pub fn parse(args: &[String]) -> Result<Command, ArgError> {
     match first.as_str() {
         "-h" | "--help" | "help" | "/?" => Ok(Command::Help),
         "-V" | "--version" => Ok(Command::Version),
+        "check" => match it.next() {
+            None => Ok(Command::Check),
+            Some(a) => Err(ArgError::Unknown(a.clone())),
+        },
+        "--uninstall" => match it.next() {
+            None => Ok(Command::Uninstall),
+            Some(a) => Err(ArgError::Unknown(a.clone())),
+        },
+        "--simulate" => {
+            let mut lparam = 0u32;
+            for a in it {
+                match a.as_str() {
+                    "--critical" => lparam |= crate::guard::ENDSESSION_CRITICAL,
+                    "--logoff" => lparam |= crate::guard::ENDSESSION_LOGOFF,
+                    other => return Err(ArgError::Unknown(other.to_string())),
+                }
+            }
+            Ok(Command::Simulate { lparam })
+        }
         "report" => {
             let mut open = false;
             let mut out = None;
@@ -63,6 +90,15 @@ mod tests {
         assert_eq!(p(&[]), Ok(Command::Startup));
         assert_eq!(p(&["--help"]), Ok(Command::Help));
         assert_eq!(p(&["-V"]), Ok(Command::Version));
+        assert_eq!(p(&["check"]), Ok(Command::Check));
+        assert_eq!(p(&["--uninstall"]), Ok(Command::Uninstall));
+        assert_eq!(p(&["--simulate"]), Ok(Command::Simulate { lparam: 0 }));
+        assert_eq!(
+            p(&["--simulate", "--critical", "--logoff"]),
+            Ok(Command::Simulate {
+                lparam: 0xC000_0000
+            })
+        );
         assert_eq!(
             p(&["report"]),
             Ok(Command::Report {
@@ -81,7 +117,12 @@ mod tests {
 
     #[test]
     fn rejects_bad_args() {
-        assert_eq!(p(&["check"]), Err(ArgError::Unknown("check".into())));
+        assert_eq!(p(&["history"]), Err(ArgError::Unknown("history".into())));
+        assert_eq!(p(&["check", "-x"]), Err(ArgError::Unknown("-x".into())));
+        assert_eq!(
+            p(&["--simulate", "--now"]),
+            Err(ArgError::Unknown("--now".into()))
+        );
         assert_eq!(p(&["report", "-x"]), Err(ArgError::Unknown("-x".into())));
         assert_eq!(
             p(&["report", "--out"]),

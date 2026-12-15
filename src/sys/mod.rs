@@ -2,13 +2,16 @@
 //!
 //! ここの関数は失敗しても panic しない（`Result` か既定値を返す）。
 
+pub mod autostart;
 pub mod console;
 pub mod evt;
+pub mod icon;
 pub mod locale;
-pub mod notify;
+pub mod process;
 pub mod shell;
 pub mod single_instance;
 pub mod tz;
+pub mod window;
 
 /// 固定長の UTF-16 バッファーに、入りきる分だけ NUL 終端で書く。
 fn copy_to_wide_buf(dst: &mut [u16], s: &str) {

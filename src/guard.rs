@@ -1,0 +1,240 @@
+//! Guard：WM_QUERYENDSESSION を受けたとき、止めるか素通しするかを決める（SPEC 4.1）。
+//!
+//! 最重要原則はフェイルオープン。判定は別スレッドで動かし、時間切れ・エラー・panic は
+//! すべて素通しにする。止めるのは「実績のあるインタープリター」が動いているときだけ（SPEC 4.4）。
+
+use std::collections::HashSet;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::Context as _;
+
+use crate::detect::{self, Candidate, DEFAULT_INTERPRETERS, Level, Rules};
+use crate::{eventlog, report, sys};
+
+/// lParam：アプリを閉じるよう求められた（インストーラーの Restart Manager など）
+pub const ENDSESSION_CLOSEAPP: u32 = 0x0000_0001;
+/// lParam：止められない・止めてはいけない
+pub const ENDSESSION_CRITICAL: u32 = 0x4000_0000;
+/// lParam：サインアウト
+pub const ENDSESSION_LOGOFF: u32 = 0x8000_0000;
+
+/// 判定にかけてよい時間。過ぎたら素通し（SPEC 5）。
+pub const TIME_LIMIT: Duration = Duration::from_secs(1);
+/// Windows Update による再起動かを見るとき、何ミリ秒前までの 1074 を見るか。
+const UPDATE_LOOKBACK_MS: u64 = 120_000;
+
+/// 判定に使う材料。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Findings {
+    /// 止める段の候補
+    pub to_block: Vec<Candidate>,
+    /// 直近の 1074 が Windows Update によるもの
+    pub by_windows_update: bool,
+}
+
+/// 素通しした理由。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pass {
+    Critical,
+    Logoff,
+    CloseApp,
+    WindowsUpdate,
+    NothingToBlock,
+    TimedOut,
+    Failed(String),
+    Panicked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Allow(Pass),
+    Block(Vec<Candidate>),
+}
+
+/// lParam だけで素通しが決まる場合。
+pub fn check_flags(lparam: u32) -> Option<Pass> {
+    if lparam & ENDSESSION_CRITICAL != 0 {
+        Some(Pass::Critical)
+    } else if lparam & ENDSESSION_LOGOFF != 0 {
+        Some(Pass::Logoff)
+    } else if lparam & ENDSESSION_CLOSEAPP != 0 {
+        Some(Pass::CloseApp)
+    } else {
+        None
+    }
+}
+
+pub fn decide(findings: Findings) -> Decision {
+    if findings.by_windows_update {
+        Decision::Allow(Pass::WindowsUpdate)
+    } else if findings.to_block.is_empty() {
+        Decision::Allow(Pass::NothingToBlock)
+    } else {
+        Decision::Block(findings.to_block)
+    }
+}
+
+/// `work` を別スレッドで動かし、`limit` までに答えが出なければ素通しにする。
+/// lParam で素通しが決まるときは `work` を動かさない。
+pub fn evaluate<F>(lparam: u32, limit: Duration, work: F) -> Decision
+where
+    F: FnOnce() -> anyhow::Result<Findings> + Send + 'static,
+{
+    if let Some(pass) = check_flags(lparam) {
+        return Decision::Allow(pass);
+    }
+    let (tx, rx) = mpsc::channel();
+    let spawned = thread::Builder::new()
+        .name("guard-detect".into())
+        .spawn(move || {
+            let result = panic::catch_unwind(AssertUnwindSafe(work));
+            // 受け手が時間切れでいなくなっていても構わない
+            let _ = tx.send(result);
+        });
+    if let Err(e) = spawned {
+        return Decision::Allow(Pass::Failed(format!("スレッドを作れない: {e}")));
+    }
+    match rx.recv_timeout(limit) {
+        Ok(Ok(Ok(findings))) => decide(findings),
+        Ok(Ok(Err(e))) => Decision::Allow(Pass::Failed(format!("{e:#}"))),
+        Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => Decision::Allow(Pass::Panicked),
+        Err(RecvTimeoutError::Timeout) => Decision::Allow(Pass::TimedOut),
+    }
+}
+
+/// いま動いている候補（止める段・見張りの段）を集める。
+pub fn scan(delayed: &HashSet<String>) -> anyhow::Result<Vec<Candidate>> {
+    let self_pid = std::process::id();
+    let session_id =
+        sys::process::session_id(self_pid).context("自分のセッション ID を取れない")?;
+    let system_root = std::env::var("SystemRoot").ok();
+    let rules = Rules {
+        interpreters: DEFAULT_INTERPRETERS,
+        system_root: system_root.as_deref(),
+        self_pid,
+        session_id,
+        delayed_paths: delayed,
+    };
+    let procs = sys::process::snapshot(|name| rules.is_interpreter(name))?;
+    Ok(detect::find_candidates(&procs, &rules))
+}
+
+/// WM_QUERYENDSESSION のときの判定材料を集める（別スレッドで動く）。
+pub fn collect(delayed: &HashSet<String>) -> anyhow::Result<Findings> {
+    let to_block: Vec<Candidate> = scan(delayed)?
+        .into_iter()
+        .filter(|c| c.level == Level::Block)
+        .collect();
+    if to_block.is_empty() {
+        return Ok(Findings {
+            to_block,
+            by_windows_update: false,
+        });
+    }
+    // 止める候補があるときだけ、Windows Update による再起動かを確かめる
+    let latest = eventlog::latest_shutdown_start(UPDATE_LOOKBACK_MS)?;
+    let by_windows_update = latest
+        .as_ref()
+        .and_then(report::shutdown_start_from)
+        .is_some_and(|s| s.by_windows_update);
+    Ok(Findings {
+        to_block,
+        by_windows_update,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    fn candidate(name: &str) -> Candidate {
+        Candidate {
+            pid: 1,
+            parent_pid: 0,
+            exe_name: "python.exe".into(),
+            exe_path: Some(r"C:\x\python.exe".into()),
+            name: Some(name.into()),
+            parent_name: None,
+            level: Level::Block,
+        }
+    }
+
+    fn found(names: &[&str], update: bool) -> Findings {
+        Findings {
+            to_block: names.iter().map(|n| candidate(n)).collect(),
+            by_windows_update: update,
+        }
+    }
+
+    #[test]
+    fn flags_pass_without_running_detection() {
+        let boom = || -> anyhow::Result<Findings> { panic!("動かしてはいけない") };
+        assert_eq!(
+            evaluate(ENDSESSION_CRITICAL, TIME_LIMIT, boom),
+            Decision::Allow(Pass::Critical)
+        );
+        assert_eq!(
+            evaluate(ENDSESSION_LOGOFF, TIME_LIMIT, boom),
+            Decision::Allow(Pass::Logoff)
+        );
+        assert_eq!(
+            evaluate(ENDSESSION_CLOSEAPP, TIME_LIMIT, boom),
+            Decision::Allow(Pass::CloseApp)
+        );
+        // CRITICAL と LOGOFF が両方立っていても素通し
+        assert_eq!(
+            evaluate(ENDSESSION_CRITICAL | ENDSESSION_LOGOFF, TIME_LIMIT, boom),
+            Decision::Allow(Pass::Critical)
+        );
+    }
+
+    #[test]
+    fn blocks_only_when_there_is_something_to_block() {
+        assert_eq!(
+            evaluate(0, TIME_LIMIT, || Ok(found(&["mail-hub-mcp"], false))),
+            Decision::Block(vec![candidate("mail-hub-mcp")])
+        );
+        assert_eq!(
+            evaluate(0, TIME_LIMIT, || Ok(found(&[], false))),
+            Decision::Allow(Pass::NothingToBlock)
+        );
+        assert_eq!(
+            evaluate(0, TIME_LIMIT, || Ok(found(&["x"], true))),
+            Decision::Allow(Pass::WindowsUpdate)
+        );
+    }
+
+    #[test]
+    fn timeout_passes_and_returns_promptly() {
+        let start = Instant::now();
+        let d = evaluate(0, Duration::from_millis(50), || {
+            thread::sleep(Duration::from_millis(500));
+            Ok(found(&["late"], false))
+        });
+        assert_eq!(d, Decision::Allow(Pass::TimedOut));
+        assert!(
+            start.elapsed() < Duration::from_millis(400),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn errors_and_panics_pass() {
+        assert!(matches!(
+            evaluate(0, TIME_LIMIT, || anyhow::bail!("壊れた")),
+            Decision::Allow(Pass::Failed(m)) if m.contains("壊れた")
+        ));
+        assert_eq!(
+            evaluate(0, TIME_LIMIT, || -> anyhow::Result<Findings> {
+                panic!("わざと")
+            }),
+            Decision::Allow(Pass::Panicked)
+        );
+    }
+}

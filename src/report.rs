@@ -344,6 +344,12 @@ pub fn analyze(events: &[Event], opts: &Options) -> Report {
     report
 }
 
+/// 1074 のイベント 1 件から、シャットダウン開始の情報を作る。1074 でなければ `None`。
+pub fn shutdown_start_from(e: &Event) -> Option<ShutdownStart> {
+    e.is(USER32, SHUTDOWN_INITIATED)
+        .then(|| shutdown_start(e, 1))
+}
+
 fn shutdown_start(e: &Event, attempts: u32) -> ShutdownStart {
     let computer = e.data("param2").unwrap_or_default();
     let initiator = strip_computer_suffix(e.data("param1").unwrap_or_default(), computer);

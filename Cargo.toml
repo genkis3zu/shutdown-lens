@@ -1,6 +1,6 @@
 [package]
 name = "shutdown-lens"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Windows のシャットダウンが止まる原因を、止まる前に名前で知らせ、止まった後にレポートする"
@@ -17,13 +17,18 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 [dependencies.windows]
 version = "0.101"
 features = [
+    "Wdk_System_Threading",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Globalization",
     "Win32_Security",
     "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_EventLog",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Shutdown",
     "Win32_System_Threading",
     "Win32_System_Time",
     "Win32_UI_Shell",

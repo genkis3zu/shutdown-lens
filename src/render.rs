@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use crate::detect::{Candidate, Level};
 use crate::i18n::Lang;
 use crate::report::{Outcome, Report, file_name};
 use crate::time::{TimeZone, Timestamp};
@@ -14,22 +15,6 @@ pub struct Context<'a> {
     pub user_profile: Option<&'a str>,
     pub version: &'a str,
 }
-
-/// ウィンドウを持たずに動くことが多い exe（SPEC 4.4 の既定値と同じ）。
-const INTERPRETERS: &[&str] = &[
-    "python.exe",
-    "pythonw.exe",
-    "node.exe",
-    "bun.exe",
-    "deno.exe",
-    "uv.exe",
-    "uvx.exe",
-    "java.exe",
-    "javaw.exe",
-    "dotnet.exe",
-    "ruby.exe",
-    "php.exe",
-];
 
 /// パスが `profile` で始まっていたら、その部分を `%USERPROFILE%` に置き換える（大文字小文字は区別しない）。
 pub fn mask_user_profile(path: &str, profile: Option<&str>) -> String {
@@ -60,7 +45,7 @@ fn hints(path: &str, lang: Lang) -> Vec<&'static str> {
     if lower.contains("\\uv\\cache\\") || lower.contains("\\uv\\tools\\") {
         out.push(t.hint_uv_tool);
     }
-    if INTERPRETERS
+    if crate::detect::DEFAULT_INTERPRETERS
         .iter()
         .any(|i| file_name(path).eq_ignore_ascii_case(i))
     {
@@ -473,11 +458,174 @@ pub fn html(report: &Report, ctx: &Context<'_>) -> String {
     h
 }
 
+// ---- Guard と check の表示 ----
+
+/// 候補 1 つの呼び名（「mail-hub-mcp（python.exe）」）。
+pub fn candidate_label(c: &Candidate, lang: Lang) -> String {
+    lang.process_label(c.name.as_deref(), &c.exe_name, c.parent_name.as_deref())
+}
+
+/// 呼び名ごとにまとめる（venv の python.exe は親子 2 つになるので 1 つに数える）。並びは最初に出た順。
+pub fn unique_labels(cands: &[Candidate], lang: Lang) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for c in cands {
+        let label = candidate_label(c, lang);
+        match out.iter_mut().find(|(l, _)| *l == label) {
+            Some((_, n)) => *n += 1,
+            None => out.push((label, 1)),
+        }
+    }
+    out
+}
+
+/// 「a、b ほか 3 件」のように、最大 `max` 個まで名前を並べる。
+pub fn names_summary(cands: &[Candidate], lang: Lang, max: usize) -> String {
+    let labels = unique_labels(cands, lang);
+    let shown: Vec<&str> = labels
+        .iter()
+        .take(max.max(1))
+        .map(|(l, _)| l.as_str())
+        .collect();
+    let sep = match lang {
+        Lang::Ja => "、",
+        Lang::En => ", ",
+    };
+    lang.and_more(&shown.join(sep), labels.len().saturating_sub(shown.len()))
+}
+
+/// ShutdownBlockReasonCreate の上限（MAX_STR_BLOCKREASON = 256、NUL を含む）。
+const MAX_BLOCK_REASON: usize = 255;
+
+/// Windows 標準の画面に出す理由文。
+pub fn block_reason(cands: &[Candidate], lang: Lang) -> String {
+    let text = lang.block_reason(&names_summary(cands, lang, 1));
+    if text.encode_utf16().count() <= MAX_BLOCK_REASON {
+        return text;
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        if out.encode_utf16().count() + ch.len_utf16() > MAX_BLOCK_REASON - 1 {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+/// `check` コマンドの表示。
+pub fn check_text(cands: &[Candidate], lang: Lang, user_profile: Option<&str>) -> String {
+    let mut out = String::new();
+    for blocking in [true, false] {
+        let level = if blocking { Level::Block } else { Level::Watch };
+        let group: Vec<&Candidate> = cands.iter().filter(|c| c.level == level).collect();
+        let _ = writeln!(out, "## {}", lang.check_heading(blocking));
+        if group.is_empty() {
+            let _ = writeln!(out, "- {}", lang.none_found());
+        }
+        for c in group {
+            let path = c
+                .exe_path
+                .as_deref()
+                .map(|p| mask_user_profile(p, user_profile))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "- {}  pid {}\n  {}",
+                candidate_label(c, lang),
+                c.pid,
+                path
+            );
+        }
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::report::{DelayedProcess, ShutdownKind, ShutdownStart};
     use crate::time::FixedOffset;
+
+    fn cand(name: Option<&str>, exe: &str, parent: Option<&str>, level: Level) -> Candidate {
+        Candidate {
+            pid: 42,
+            parent_pid: 0,
+            exe_name: exe.into(),
+            exe_path: Some(format!("C:\\Users\\taro\\x\\{exe}")),
+            name: name.map(str::to_string),
+            parent_name: parent.map(str::to_string),
+            level,
+        }
+    }
+
+    #[test]
+    fn labels_are_deduplicated_in_order() {
+        let cands = [
+            cand(
+                Some("mail-hub-mcp"),
+                "python.exe",
+                Some("claude.exe"),
+                Level::Block,
+            ),
+            cand(
+                Some("mail-hub-mcp"),
+                "python.exe",
+                Some("python.exe"),
+                Level::Block,
+            ),
+            cand(None, "node.exe", Some("claude.exe"), Level::Block),
+            cand(None, "uv.exe", None, Level::Block),
+        ];
+        assert_eq!(
+            unique_labels(&cands, Lang::Ja),
+            [
+                ("mail-hub-mcp（python.exe）".to_string(), 2),
+                ("node.exe（親: claude.exe）".to_string(), 1),
+                ("uv.exe".to_string(), 1),
+            ]
+        );
+        assert_eq!(
+            names_summary(&cands, Lang::Ja, 2),
+            "mail-hub-mcp（python.exe）、node.exe（親: claude.exe）ほか 1 件"
+        );
+        assert_eq!(
+            names_summary(&cands, Lang::En, 1),
+            "mail-hub-mcp (python.exe) and 2 others"
+        );
+        assert_eq!(
+            block_reason(&cands, Lang::Ja),
+            "mail-hub-mcp（python.exe）ほか 2 件が残っています。キャンセルして閉じてから、もう一度シャットダウンしてください"
+        );
+    }
+
+    #[test]
+    fn block_reason_fits_the_os_limit() {
+        let long = "あ".repeat(400);
+        let cands = [cand(Some(&long), "python.exe", None, Level::Block)];
+        let r = block_reason(&cands, Lang::Ja);
+        assert_eq!(r.encode_utf16().count(), MAX_BLOCK_REASON);
+        assert!(r.ends_with('…'));
+    }
+
+    #[test]
+    fn check_text_groups_and_masks() {
+        let cands = [
+            cand(Some("mail-hub-mcp"), "python.exe", None, Level::Block),
+            cand(Some("watcher"), "node.exe", None, Level::Watch),
+        ];
+        let s = check_text(&cands, Lang::Ja, Some("C:\\Users\\taro"));
+        assert!(s.starts_with("## 止める（過去 30 日"), "{s}");
+        assert!(
+            s.contains("- mail-hub-mcp（python.exe）  pid 42\n  %USERPROFILE%\\x\\python.exe"),
+            "{s}"
+        );
+        assert!(s.contains("## 見張り"), "{s}");
+        assert!(s.contains("- watcher（node.exe）"), "{s}");
+        let empty = check_text(&[], Lang::En, None);
+        assert_eq!(empty.matches("- None").count(), 2);
+    }
 
     fn ts(s: &str) -> Timestamp {
         Timestamp::parse_iso8601(s).unwrap()

@@ -50,6 +50,7 @@ Windows のシャットダウン・再起動が「止まる／終わらない」
 
 - `lParam` に `ENDSESSION_CRITICAL` が立っている（止められない／止めてはいけない）
 - `lParam` に `ENDSESSION_LOGOFF` が立っている（サインアウト。対象はシャットダウンと再起動だけにする）
+- `lParam` に `ENDSESSION_CLOSEAPP` が立っている（インストーラーの Restart Manager などが、アプリを閉じるよう求めている）
 - 直近 1074 の発行元が Windows Update 系（`MoUsoCoreWorker.exe`、`MoNotificationUx.exe` の計画済み理由コード、`TrustedInstaller.exe`）で、設定 `block_on_update_restart = false`（既定）
 - モードが `notify` または `off`
 - 判定処理が時間切れ（4.6）・エラー・panic
@@ -198,8 +199,8 @@ src/
   main.rs          エントリポイント、単一インスタンス
   lib.rs           モジュールの宣言（unsafe はクレート全体で禁止し sys だけ許可）
   cli.rs           引数解析（純粋関数）
-  guard.rs         WM_QUERYENDSESSION / WM_ENDSESSION の処理（v0.2）
-  detect.rs        候補プロセスの判定（純粋関数＋ OS 呼び出しは sys 経由）（v0.2）
+  guard.rs         WM_QUERYENDSESSION で止めるか素通しするか（判定は別スレッド、1 秒で打ち切り）
+  detect.rs        候補プロセスの判定と表示名（純粋関数）
   event.rs         イベント 1 件と、その XML の読み取り（純粋関数）
   report.rs        イベント列 → レポートの判定（純粋関数）
   render.rs        レポート → 通知文・テキスト・HTML（純粋関数）
@@ -211,7 +212,7 @@ src/
   i18n.rs          文言
   paths.rs         データの置き場所
   logging.rs       ログ（1MB × 3 世代）
-  sys/             unsafe な Win32 呼び出しはすべてここに閉じ込める（バルーン通知は sys/notify.rs）
+  sys/             unsafe な Win32 呼び出しはすべてここに閉じ込める（常駐ウィンドウは sys/window.rs、プロセス一覧は sys/process.rs）
 ```
 
 ## 7. テスト方針
