@@ -21,14 +21,17 @@ const SHARED_PROFILE_DIRS: &[&str] = &["public", "default", "default user", "all
 /// 伏せたユーザー名の代わりに入れる文字列。
 const MASKED_USER: &str = "<user>";
 
-/// パスの続きとみなす文字か（`C:\Users\taro` の後ろに `2` が続けば別のフォルダー）。
-fn continues_name(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '-' | '.')
+/// パスの要素の終わりを示す文字か（Windows のファイル名に使えない文字と制御文字）。
+/// 空白・アポストロフィ・日本語の句読点は名前に含まれうるので、終わりとはみなさない。
+fn ends_path_element(c: char) -> bool {
+    matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()
 }
 
 /// 外から来た文字列（パス、エラーダイアログの本文など）に含まれるユーザー名を伏せる。
 /// - 自分の `%USERPROFILE%` の値は、文字列のどこにあっても `%USERPROFILE%` に置き換える
-/// - それ以外の `\Users\名前`（別のユーザー）は、名前を `<user>` に置き換える
+///   （直後がパスの区切りか文字列の終わりのときだけ。`C:\Users\taro yamada` は自分ではない）
+/// - それ以外の `\Users\名前`（別のユーザー）は、次の区切りまでを丸ごと `<user>` に置き換える
+///   （名前の後ろに文が続いていれば、その文も伏せる。漏らすより伏せすぎる側に倒す）
 ///
 /// 大文字小文字は区別しない（ASCII のみ。日本語のユーザー名はそのまま比べる）。
 pub fn mask_text(text: &str, profile: Option<&str>) -> String {
@@ -46,11 +49,11 @@ fn replace_profile(s: &str, profile: &str) -> String {
     let mut i = 0;
     while i < s.len() {
         let end = i + profile.len();
-        if s.is_char_boundary(i)
-            && s.is_char_boundary(end.min(s.len()))
-            && end <= s.len()
+        if end <= s.len()
+            && s.is_char_boundary(i)
+            && s.is_char_boundary(end)
             && s[i..end].eq_ignore_ascii_case(profile)
-            && !s[end..].chars().next().is_some_and(continues_name)
+            && s[end..].chars().next().is_none_or(ends_path_element)
         {
             out.push_str("%USERPROFILE%");
             i = end;
@@ -64,7 +67,6 @@ fn replace_profile(s: &str, profile: &str) -> String {
 }
 
 fn mask_other_users(s: &str) -> String {
-    const MAX_NAME: usize = 64;
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     loop {
@@ -83,26 +85,15 @@ fn mask_other_users(s: &str) -> String {
         let after = pos + 7;
         out.push_str(&rest[..after]);
         let tail = &rest[after..];
-        let name_len: usize = tail
-            .chars()
-            .take_while(|c| {
-                !matches!(
-                    c,
-                    '\\' | '/' | '"' | '\'' | '<' | '>' | '|' | '\r' | '\n' | '\t' | '。' | '、'
-                )
-            })
-            .take(MAX_NAME)
-            .map(char::len_utf8)
-            .sum();
+        let name_len = tail.find(ends_path_element).unwrap_or(tail.len());
         let name = &tail[..name_len];
         let keep = name.is_empty()
             || name.starts_with(['%', '<'])
-            || SHARED_PROFILE_DIRS.contains(&name.to_lowercase().as_str());
+            || SHARED_PROFILE_DIRS.contains(&name.trim().to_lowercase().as_str());
         out.push_str(if keep { name } else { MASKED_USER });
         rest = &tail[name_len..];
     }
 }
-
 /// パスから分かる補足。
 fn hints(path: &str, lang: Lang) -> Vec<&'static str> {
     let t = lang.texts();
@@ -120,11 +111,13 @@ fn hints(path: &str, lang: Lang) -> Vec<&'static str> {
     out
 }
 
-fn kind_label(report: &Report, lang: Lang) -> String {
-    match &report.start {
-        Some(s) => lang.kind(&s.kind),
-        None => lang.kind(&crate::report::ShutdownKind::PowerOff),
-    }
+/// 操作の種類。判別できなかったときは OS の文言をそのまま出すので、伏せ字をかける。
+fn kind_label(report: &Report, ctx: &Context<'_>) -> String {
+    let kind = match &report.start {
+        Some(s) => ctx.lang.kind(&s.kind),
+        None => ctx.lang.kind(&crate::report::ShutdownKind::PowerOff),
+    };
+    mask_text(&kind, ctx.user_profile)
 }
 
 /// 1 行の見出し。
@@ -136,9 +129,9 @@ pub fn headline(report: &Report, ctx: &Context<'_>) -> String {
             lang.headline_normal(d.as_deref())
         }
         Outcome::Slow { duration_secs } => {
-            lang.headline_slow(&kind_label(report, lang), &lang.duration(*duration_secs))
+            lang.headline_slow(&kind_label(report, ctx), &lang.duration(*duration_secs))
         }
-        Outcome::Stuck { .. } => lang.headline_stuck(&kind_label(report, lang)),
+        Outcome::Stuck { .. } => lang.headline_stuck(&kind_label(report, ctx)),
         Outcome::Crashed => lang.headline_crashed().to_string(),
         Outcome::Unknown(reason) => lang.headline_unknown(*reason).to_string(),
     }
@@ -209,7 +202,11 @@ fn details(report: &Report, ctx: &Context<'_>) -> Vec<(&'static str, String)> {
     if let Some(s) = &report.start {
         rows.push((
             t.label_started,
-            format!("{}（{}）", time(ctx, s.time), lang.kind(&s.kind)),
+            format!(
+                "{}（{}）",
+                time(ctx, s.time),
+                mask_text(&lang.kind(&s.kind), ctx.user_profile)
+            ),
         ));
         rows.push((t.label_initiator, mask_text(&s.initiator, ctx.user_profile)));
         if !s.reason.is_empty() {
@@ -798,6 +795,35 @@ mod tests {
         );
         assert_eq!(m("あいう"), "あいう");
         assert_eq!(m("末尾 C:\\Users\\"), "末尾 C:\\Users\\");
+    }
+
+    /// Codex の 2 回目のレビューで見つかった伏せ漏れ
+    #[test]
+    fn masks_whole_folder_names() {
+        let p = Some("C:\\Users\\taro");
+        let m = |s: &str| mask_text(s, p);
+        // 自分の名前で始まる別のフォルダー（空白入り）は、自分として一部だけ置き換えない
+        assert_eq!(m("C:\\Users\\taro yamada\\x"), "C:\\Users\\<user>\\x");
+        // アポストロフィ入りの名前
+        assert_eq!(m("C:\\Users\\O'Connor\\x"), "C:\\Users\\<user>\\x");
+        // 長い名前も末尾まで伏せる
+        let long = format!("C:\\Users\\{}\\x", "n".repeat(200));
+        assert_eq!(m(&long), "C:\\Users\\<user>\\x");
+        // 名前の後ろに文が続くときは、文ごと伏せる（漏らすより伏せすぎる）
+        assert_eq!(m("C:\\Users\\hanako を開けません"), "C:\\Users\\<user>");
+        // 自分のパスの直後が区切りなら置き換える
+        assert_eq!(m("\"C:\\Users\\taro\" x"), "\"%USERPROFILE%\" x");
+    }
+
+    #[test]
+    fn unknown_shutdown_kind_is_masked() {
+        let mut r = stuck_report();
+        if let Some(s) = r.start.as_mut() {
+            s.kind = ShutdownKind::Other("C:\\Users\\hanako\\x".into());
+        }
+        for out in [text(&r, &ctx(Lang::Ja)), html(&r, &ctx(Lang::Ja))] {
+            assert!(!out.contains("hanako"), "{out}");
+        }
     }
 
     #[test]

@@ -7,8 +7,10 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::thread;
+use std::time::Duration;
 
 pub const FILE_NAME: &str = "shutdown-lens.log";
 pub const MAX_BYTES: u64 = 1024 * 1024;
@@ -91,13 +93,32 @@ impl Write for RotatingFile {
     }
 }
 
+/// 書き込みスレッドへの知らせ。
+enum Msg {
+    Data(Vec<u8>),
+    /// ここまでに渡したログを書き終えたら返事をする
+    Flush(SyncSender<()>),
+}
+
 /// ログを書き込みスレッドに渡すだけの書き手。待たずに戻り、満杯なら捨てる。
 #[derive(Clone)]
-pub struct NonBlocking(SyncSender<Vec<u8>>);
+pub struct NonBlocking(SyncSender<Msg>);
+
+impl NonBlocking {
+    /// ここまでに渡したログが書き終わるのを、最大 `timeout` だけ待つ。書き終わったら true。
+    /// 終了するときに使う（シャットダウンの問い合わせへの応答では呼ばない）。
+    pub fn flush_wait(&self, timeout: Duration) -> bool {
+        let (ack_tx, ack_rx) = sync_channel(1);
+        if self.0.try_send(Msg::Flush(ack_tx)).is_err() {
+            return false;
+        }
+        ack_rx.recv_timeout(timeout).is_ok()
+    }
+}
 
 impl Write for NonBlocking {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self.0.try_send(buf.to_vec()) {
+        match self.0.try_send(Msg::Data(buf.to_vec())) {
             Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
                 Ok(buf.len())
             }
@@ -114,16 +135,33 @@ pub fn spawn_writer<W: Write + Send + 'static>(
     mut sink: W,
     queue_len: usize,
 ) -> io::Result<NonBlocking> {
-    let (tx, rx) = sync_channel::<Vec<u8>>(queue_len);
+    let (tx, rx) = sync_channel::<Msg>(queue_len);
     thread::Builder::new()
         .name("log-writer".into())
         .spawn(move || {
-            for buf in rx {
-                let _ = sink.write_all(&buf);
-                let _ = sink.flush();
+            for msg in rx {
+                match msg {
+                    Msg::Data(buf) => {
+                        let _ = sink.write_all(&buf);
+                        let _ = sink.flush();
+                    }
+                    Msg::Flush(ack) => {
+                        let _ = ack.try_send(());
+                    }
+                }
             }
         })?;
     Ok(NonBlocking(tx))
+}
+
+/// `init` で作った書き手（終了時の `flush` 用）。
+static WRITER: OnceLock<NonBlocking> = OnceLock::new();
+
+/// 書き込み待ちのログを、最大 `timeout` だけ待って書き出す。ログを始めていなければ何もしない。
+pub fn flush(timeout: Duration) {
+    if let Some(w) = WRITER.get() {
+        let _ = w.flush_wait(timeout);
+    }
 }
 
 /// ログを始める。`dir` が `None` か開けなければ、ログなしで続ける。
@@ -135,6 +173,7 @@ pub fn init(dir: Option<&Path>) {
     let Ok(writer) = spawn_writer(file, QUEUE_LEN) else {
         return;
     };
+    let _ = WRITER.set(writer.clone());
     let _ = tracing_subscriber::fmt()
         .with_writer(move || writer.clone())
         .with_ansi(false)
@@ -169,6 +208,29 @@ mod tests {
         }
         assert!(start.elapsed() < std::time::Duration::from_millis(500));
         drop(release);
+    }
+
+    /// 終了時の flush で、渡したログが書き終わる
+    #[test]
+    fn flush_wait_drains_queue() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Shared(Arc<Mutex<Vec<u8>>>);
+        impl Write for Shared {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Shared::default();
+        let mut w = spawn_writer(sink.clone(), 16).unwrap();
+        w.write_all(b"a\n").unwrap();
+        w.write_all(b"b\n").unwrap();
+        assert!(w.flush_wait(Duration::from_secs(5)));
+        assert_eq!(sink.0.lock().unwrap().as_slice(), b"a\nb\n");
     }
 
     #[test]

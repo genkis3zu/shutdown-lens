@@ -2,6 +2,9 @@
 
 use std::path::Path;
 
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
@@ -29,5 +32,30 @@ pub fn open(path: &Path) -> Result<(), OpenError> {
         Ok(())
     } else {
         Err(OpenError(code))
+    }
+}
+
+/// 別のスレッドでファイルを開く（呼んだスレッドは待たない）。
+/// ShellExecute は COM のシェル拡張を使うことがあるので、そのスレッドで COM を初期化する。
+pub fn open_in_background(
+    path: std::path::PathBuf,
+    on_error: impl FnOnce(OpenError) + Send + 'static,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("open-file".into())
+        .spawn(move || {
+            // SAFETY: このスレッドで初めての COM 初期化。成功したときだけ最後に解除する。
+            let hr =
+                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+            if let Err(e) = open(&path) {
+                on_error(e);
+            }
+            if hr.is_ok() {
+                // SAFETY: 上の CoInitializeEx が成功したときだけ呼ぶ。
+                unsafe { CoUninitialize() };
+            }
+        });
+    if spawned.is_err() {
+        tracing::warn!("ファイルを開くスレッドを作れない");
     }
 }

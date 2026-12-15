@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 
@@ -79,9 +79,10 @@ pub fn decide(findings: Findings) -> Decision {
     }
 }
 
-/// `work` を別スレッドで動かし、`limit` までに答えが出なければ素通しにする。
+/// `work` を別スレッドで動かし、`deadline` までに答えが出なければ素通しにする。
+/// 期限は呼ぶ側が問い合わせを受けた時刻から決める（スレッドを作る時間も含めて数える）。
 /// lParam で素通しが決まるときは `work` を動かさない。
-pub fn evaluate<F>(lparam: u32, limit: Duration, work: F) -> Decision
+pub fn evaluate<F>(lparam: u32, deadline: Instant, work: F) -> Decision
 where
     F: FnOnce() -> anyhow::Result<Findings> + Send + 'static,
 {
@@ -99,7 +100,7 @@ where
     if let Err(e) = spawned {
         return Decision::Allow(Pass::Failed(format!("スレッドを作れない: {e}")));
     }
-    match rx.recv_timeout(limit) {
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(Ok(findings))) => decide(findings),
         Ok(Ok(Err(e))) => Decision::Allow(Pass::Failed(format!("{e:#}"))),
         Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => Decision::Allow(Pass::Panicked),
@@ -150,9 +151,11 @@ pub fn collect(delayed: &HashSet<String>) -> anyhow::Result<Findings> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
+
+    fn soon() -> Instant {
+        Instant::now() + TIME_LIMIT
+    }
 
     fn candidate(name: &str) -> Candidate {
         Candidate {
@@ -177,20 +180,20 @@ mod tests {
     fn flags_pass_without_running_detection() {
         let boom = || -> anyhow::Result<Findings> { panic!("動かしてはいけない") };
         assert_eq!(
-            evaluate(ENDSESSION_CRITICAL, TIME_LIMIT, boom),
+            evaluate(ENDSESSION_CRITICAL, soon(), boom),
             Decision::Allow(Pass::Critical)
         );
         assert_eq!(
-            evaluate(ENDSESSION_LOGOFF, TIME_LIMIT, boom),
+            evaluate(ENDSESSION_LOGOFF, soon(), boom),
             Decision::Allow(Pass::Logoff)
         );
         assert_eq!(
-            evaluate(ENDSESSION_CLOSEAPP, TIME_LIMIT, boom),
+            evaluate(ENDSESSION_CLOSEAPP, soon(), boom),
             Decision::Allow(Pass::CloseApp)
         );
         // CRITICAL と LOGOFF が両方立っていても素通し
         assert_eq!(
-            evaluate(ENDSESSION_CRITICAL | ENDSESSION_LOGOFF, TIME_LIMIT, boom),
+            evaluate(ENDSESSION_CRITICAL | ENDSESSION_LOGOFF, soon(), boom),
             Decision::Allow(Pass::Critical)
         );
     }
@@ -198,15 +201,15 @@ mod tests {
     #[test]
     fn blocks_only_when_there_is_something_to_block() {
         assert_eq!(
-            evaluate(0, TIME_LIMIT, || Ok(found(&["mail-hub-mcp"], false))),
+            evaluate(0, soon(), || Ok(found(&["mail-hub-mcp"], false))),
             Decision::Block(vec![candidate("mail-hub-mcp")])
         );
         assert_eq!(
-            evaluate(0, TIME_LIMIT, || Ok(found(&[], false))),
+            evaluate(0, soon(), || Ok(found(&[], false))),
             Decision::Allow(Pass::NothingToBlock)
         );
         assert_eq!(
-            evaluate(0, TIME_LIMIT, || Ok(found(&["x"], true))),
+            evaluate(0, soon(), || Ok(found(&["x"], true))),
             Decision::Allow(Pass::WindowsUpdate)
         );
     }
@@ -214,7 +217,7 @@ mod tests {
     #[test]
     fn timeout_passes_and_returns_promptly() {
         let start = Instant::now();
-        let d = evaluate(0, Duration::from_millis(50), || {
+        let d = evaluate(0, Instant::now() + Duration::from_millis(50), || {
             thread::sleep(Duration::from_millis(500));
             Ok(found(&["late"], false))
         });
@@ -229,11 +232,11 @@ mod tests {
     #[test]
     fn errors_and_panics_pass() {
         assert!(matches!(
-            evaluate(0, TIME_LIMIT, || anyhow::bail!("壊れた")),
+            evaluate(0, soon(), || anyhow::bail!("壊れた")),
             Decision::Allow(Pass::Failed(m)) if m.contains("壊れた")
         ));
         assert_eq!(
-            evaluate(0, TIME_LIMIT, || -> anyhow::Result<Findings> {
+            evaluate(0, soon(), || -> anyhow::Result<Findings> {
                 panic!("わざと")
             }),
             Decision::Allow(Pass::Panicked)

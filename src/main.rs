@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 
@@ -46,14 +47,17 @@ fn main() -> ExitCode {
         Err(ArgError::MissingValue(flag)) => Err(anyhow!(lang.cli_missing_value(flag))),
     };
 
-    match result {
+    let code = match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!("{e:#}");
             eprintln!("{}", lang.cli_error(&format!("{e:#}")));
             ExitCode::FAILURE
         }
-    }
+    };
+    // 書き込み待ちのログを書き出してから終わる（長くは待たない）
+    logging::flush(Duration::from_millis(500));
+    code
 }
 
 fn report_command(lang: Lang, open: bool, out: Option<PathBuf>) -> Result<()> {

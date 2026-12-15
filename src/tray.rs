@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,8 @@ const ID_AUTOSTART: u32 = 4;
 const ID_EXIT: u32 = 5;
 /// 別スレッドの「今チェック」が終わった知らせ（`WindowRef::post` の ID）
 const MSG_CHECK_DONE: u32 = 1;
+/// これより長く終わらない「今チェック」は見捨てて、やり直せるようにする
+const CHECK_STALE: Duration = Duration::from_secs(30);
 
 /// `--simulate` で判定にわざと入れる失敗（環境変数 SHUTDOWN_LENS_FAULT）。
 #[derive(Debug, Clone, Copy)]
@@ -118,7 +121,10 @@ struct App {
     icon_shown: bool,
     /// 「今チェック」の結果（別スレッドが書き、`app_message` で受け取る）
     check_result: CheckSlot,
-    check_running: bool,
+    /// 「今チェック」を始めた時刻（動いていなければ `None`）
+    check_started: Option<Instant>,
+    /// 自動起動が有効か（メニューの表示用。レジストリは別スレッドで読み書きする）
+    autostart_on: Arc<AtomicBool>,
     balloon: BalloonTarget,
 }
 
@@ -148,9 +154,8 @@ impl App {
         let Some(path) = &self.report_path else {
             return;
         };
-        if let Err(e) = sys::shell::open(path) {
-            warn!("レポートを開けない: {e}");
-        }
+        // ブラウザーの起動を待たない（UI スレッドはシャットダウンの問い合わせにすぐ答える）
+        sys::shell::open_in_background(path.clone(), |e| warn!("レポートを開けない: {e}"));
         if self.attention.take().is_some() {
             window::tray_update(hwnd, self.current_icon(), &self.tip());
         }
@@ -158,31 +163,47 @@ impl App {
 
     /// 「今チェック」を別スレッドで始める（UI スレッドを止めず、シャットダウンの問い合わせにすぐ答えるため）。
     fn check_now(&mut self, hwnd: HWND) {
-        if self.check_running {
-            return;
+        if let Some(started) = self.check_started {
+            // 完了の知らせを取りこぼしていても、結果が届いていれば出す
+            if self.slot_has_result() {
+                self.show_check_result(hwnd);
+                return;
+            }
+            // 動いている途中なら待つ。長く終わらないもの（panic 等）は見捨てて、やり直す
+            if started.elapsed() < CHECK_STALE {
+                return;
+            }
+            warn!("前回の今チェックが終わらないので、やり直す");
         }
-        self.check_running = true;
+        self.check_started = Some(Instant::now());
         let delayed = Arc::clone(&self.delayed);
         let slot = Arc::clone(&self.check_result);
         let target = WindowRef::new(hwnd);
         let spawned = std::thread::Builder::new()
             .name("check-now".into())
             .spawn(move || {
-                let result = guard::scan(&delayed).map_err(|e| format!("{e:#}"));
+                let result = std::panic::catch_unwind(|| guard::scan(&delayed))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("panic")))
+                    .map_err(|e| format!("{e:#}"));
                 if let Ok(mut s) = slot.lock() {
                     *s = Some(result);
                 }
+                // 届かなくても、次の「今チェック」で結果を拾う
                 target.post(MSG_CHECK_DONE);
             });
         if let Err(e) = spawned {
-            self.check_running = false;
+            self.check_started = None;
             warn!("今チェックを始められない: {e}");
         }
     }
 
+    fn slot_has_result(&self) -> bool {
+        self.check_result.lock().is_ok_and(|s| s.is_some())
+    }
+
     /// 「今チェック」の結果を通知する。
     fn show_check_result(&mut self, hwnd: HWND) {
-        self.check_running = false;
+        self.check_started = None;
         let Some(result) = self.check_result.lock().ok().and_then(|mut s| s.take()) else {
             return;
         };
@@ -216,24 +237,30 @@ impl App {
         }
     }
 
+    /// 自動起動を切り替える。レジストリの読み書きは別スレッドで行う。
     fn toggle_autostart(&self) {
-        let Some(cmd) = autostart_command() else {
-            return;
-        };
-        let result = if autostart_enabled(&cmd) {
-            sys::autostart::remove()
-        } else {
-            sys::autostart::set(&cmd)
-        };
-        if let Err(e) = result {
-            warn!("自動起動を切り替えられない: {e}");
-        }
+        let state = Arc::clone(&self.autostart_on);
+        spawn_quietly("autostart", move || {
+            let Some(cmd) = autostart_command() else {
+                return;
+            };
+            let enabled = autostart_enabled(&cmd);
+            let result = if enabled {
+                sys::autostart::remove()
+            } else {
+                sys::autostart::set(&cmd)
+            };
+            match result {
+                Ok(()) => state.store(!enabled, Ordering::Relaxed),
+                Err(e) => warn!("自動起動を切り替えられない: {e}"),
+            }
+        });
     }
 
     fn show_menu(&mut self, hwnd: HWND) {
         let lang = self.lang;
         let status = lang.menu_status(self.version, self.delayed.len());
-        let autostart_on = autostart_command().is_some_and(|c| autostart_enabled(&c));
+        let autostart_on = self.autostart_on.load(Ordering::Relaxed);
         let items = [
             MenuItem {
                 id: ID_STATUS,
@@ -297,28 +324,35 @@ impl App {
     }
 
     /// 初めての起動なら、自動起動を登録するか聞く（1 回だけ）。
+    /// 初めての起動なら、自動起動を登録するか聞く（1 回だけ）。
+    /// ファイル・レジストリ・ダイアログはすべて別スレッドで行う（UI スレッドを止めない）。
     fn ask_autostart_once(&self) {
-        let Some(marker) = paths::data_dir().map(|d| d.join(ASKED_MARKER)) else {
-            return;
-        };
-        let Some(cmd) = autostart_command() else {
-            return;
-        };
-        if marker.exists() || autostart_enabled(&cmd) {
-            return;
-        }
-        // 先に印を書く（書けない環境で毎回聞かないように、書けなければ聞かない）
-        if let Some(dir) = marker.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if std::fs::write(&marker, b"").is_err() {
-            return;
-        }
-        if window::ask_yes_no(self.lang.autostart_question(), "ShutdownLens")
-            && let Err(e) = sys::autostart::set(&cmd)
-        {
-            warn!("自動起動を登録できない: {e}");
-        }
+        let lang = self.lang;
+        let state = Arc::clone(&self.autostart_on);
+        spawn_quietly("autostart-ask", move || {
+            let Some(marker) = paths::data_dir().map(|d| d.join(ASKED_MARKER)) else {
+                return;
+            };
+            let Some(cmd) = autostart_command() else {
+                return;
+            };
+            if marker.exists() || autostart_enabled(&cmd) {
+                return;
+            }
+            // 先に印を書く（書けない環境で毎回聞かないように、書けなければ聞かない）
+            if let Some(dir) = marker.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if std::fs::write(&marker, b"").is_err() {
+                return;
+            }
+            if window::ask_yes_no(lang.autostart_question(), "ShutdownLens") {
+                match sys::autostart::set(&cmd) {
+                    Ok(()) => state.store(true, Ordering::Relaxed),
+                    Err(e) => warn!("自動起動を登録できない: {e}"),
+                }
+            }
+        });
     }
 }
 
@@ -352,14 +386,20 @@ impl Handler for App {
         } else {
             None
         };
-        let decision = guard::evaluate(lparam, guard::TIME_LIMIT, move || {
+        // 問い合わせを受けた時刻から 1 秒。判定も、理由文の登録も、この中で終える
+        let deadline = start + guard::TIME_LIMIT;
+        let mut decision = guard::evaluate(lparam, deadline, move || {
             if let Some(f) = fault {
                 f.apply()?;
             }
             guard::collect(&delayed)
         });
+        if matches!(decision, Decision::Block(_)) && Instant::now() >= deadline {
+            decision = Decision::Allow(guard::Pass::TimedOut);
+        }
         let elapsed = start.elapsed();
 
+        let mut late = false;
         let allow = match &decision {
             Decision::Allow(pass) => {
                 info!(
@@ -371,7 +411,14 @@ impl Handler for App {
             }
             Decision::Block(cands) => {
                 let reason = render::block_reason(cands, self.lang);
-                if window::block_reason_set(hwnd, &reason) {
+                let set = window::block_reason_set(hwnd, &reason);
+                if set && Instant::now() >= deadline {
+                    // 登録までに期限を過ぎたら、取り消して素通し
+                    window::block_reason_clear(hwnd);
+                    info!("WM_QUERYENDSESSION: 理由文の登録で期限を過ぎたので素通し");
+                    late = true;
+                    true
+                } else if set {
                     info!(
                         "WM_QUERYENDSESSION: 止めた（{reason}）{} ms",
                         elapsed.as_millis()
@@ -384,6 +431,9 @@ impl Handler for App {
                 }
             }
         };
+        if late {
+            decision = Decision::Allow(guard::Pass::TimedOut);
+        }
         LAST_QUERY.with(|l| *l.borrow_mut() = Some(LastQuery { decision, elapsed }));
         allow
     }
@@ -427,6 +477,13 @@ impl Handler for App {
         if id == MSG_CHECK_DONE {
             self.show_check_result(hwnd);
         }
+    }
+}
+
+/// 名前付きのスレッドで `f` を動かす。作れなければログだけ残す。
+fn spawn_quietly(name: &str, f: impl FnOnce() + Send + 'static) {
+    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f) {
+        warn!("スレッド {name} を作れない: {e}");
     }
 }
 
@@ -487,6 +544,8 @@ pub fn run(lang: Lang, version: &'static str) -> Result<()> {
         warn!("SetProcessShutdownParameters に失敗");
     }
 
+    // ウィンドウを作る前に読む（このときはまだシャットダウンの問い合わせは来ない）
+    let autostart_now = autostart_command().is_some_and(|c| autostart_enabled(&c));
     let app = App {
         lang,
         version,
@@ -499,7 +558,8 @@ pub fn run(lang: Lang, version: &'static str) -> Result<()> {
         icons: Some(Icons::new()),
         icon_shown: false,
         check_result: CheckSlot::default(),
-        check_running: false,
+        check_started: None,
+        autostart_on: Arc::new(AtomicBool::new(autostart_now)),
         balloon: BalloonTarget::None,
     };
     window::create(CLASS_RESIDENT, Box::new(app))?;
@@ -526,6 +586,7 @@ pub fn simulate(lang: Lang, version: &'static str, lparam: u32) -> Result<Simula
             HashSet::new()
         }
     };
+    let autostart_now = false;
     let app = App {
         lang,
         version,
@@ -538,7 +599,8 @@ pub fn simulate(lang: Lang, version: &'static str, lparam: u32) -> Result<Simula
         icons: None,
         icon_shown: false,
         check_result: CheckSlot::default(),
-        check_running: false,
+        check_started: None,
+        autostart_on: Arc::new(AtomicBool::new(autostart_now)),
         balloon: BalloonTarget::None,
     };
     let hwnd = window::create(CLASS_SIMULATE, Box::new(app))?;
