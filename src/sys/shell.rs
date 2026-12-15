@@ -5,6 +5,7 @@ use std::path::Path;
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
@@ -62,4 +63,18 @@ pub fn open_in_background(
     if spawned.is_err() {
         tracing::warn!("ファイルを開くスレッドを作れない");
     }
+}
+
+/// システムフォルダー（`C:\Windows\System32`）。取れなければ `None`。
+/// 外部の exe は名前だけで起動せず、ここからの絶対パスで起動する（同じフォルダーの偽物を拾わない）。
+pub fn system_directory() -> Option<std::path::PathBuf> {
+    let mut buf = [0u16; 260];
+    // SAFETY: buf は 260 文字分の書き込み可能な領域。戻り値は書いた文字数（足りなければ必要な数）。
+    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(String::from_utf16_lossy(
+        &buf[..n],
+    )))
 }

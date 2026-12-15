@@ -68,7 +68,10 @@ fn main() -> ExitCode {
 fn load_config() -> config::Config {
     let loaded = config::load(paths::config_file().as_deref());
     if let Some(e) = &loaded.error {
-        eprintln!("config.toml: {e}");
+        eprintln!(
+            "config.toml: {}",
+            mask_text(e, paths::user_profile().as_deref())
+        );
     }
     loaded.config
 }
@@ -182,7 +185,7 @@ fn doctor_command(lang: Lang) -> Result<()> {
     let config_path = paths::config_file();
     let loaded = config::load(config_path.as_deref());
     let config_state = match (&config_path, &loaded.error) {
-        (_, Some(e)) => e.clone(),
+        (_, Some(e)) => mask_text(e, profile.as_deref()),
         (Some(p), None) if p.exists() => l.config_ok.to_string(),
         _ => l.config_missing.to_string(),
     };

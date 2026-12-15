@@ -103,7 +103,12 @@ fn mask_other_users(s: &str) -> String {
             out.push_str(rest);
             return out;
         };
-        let after = pos + 7;
+        let mut after = pos + 7;
+        // 区切りが重なっていても（TOML の文字列の `C:\\Users\\名前` など）、その先の名前を伏せる
+        after += rest[after..]
+            .chars()
+            .take_while(|c| matches!(c, '\\' | '/'))
+            .count();
         out.push_str(&rest[..after]);
         let tail = &rest[after..];
         let name_len = tail.find(ends_path_element).unwrap_or(tail.len());
@@ -970,6 +975,12 @@ mod tests {
         assert_eq!(m("C:\\Users\\hanako を開けません"), "C:\\Users\\<user>");
         // 自分のパスの直後が区切りなら置き換える
         assert_eq!(m("\"C:\\Users\\taro\" x"), "\"%USERPROFILE%\" x");
+        // 区切りが重なっている（TOML のエラー文に出る設定の行）
+        assert_eq!(
+            m(r#"include = ["C:\\Users\\hanako\\x.exe"]"#),
+            r#"include = ["C:\\Users\\<user>\\x.exe"]"#
+        );
+        assert_eq!(m("C://Users//hanako//x"), "C://Users//<user>//x");
     }
 
     /// Codex の 3 回目のレビューで見つかった伏せ漏れ（プロファイルが C:\Users 以外にある）

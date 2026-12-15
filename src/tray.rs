@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -23,6 +23,7 @@ use crate::detect::{Candidate, Level};
 use crate::guard::{self, Decision, Inputs, Pass};
 use crate::history::{self, EndRecord, GuardState, Learned, Pause, QueryDecision, QueryRecord};
 use crate::i18n::Lang;
+use crate::render::mask_text;
 use crate::report::ShutdownKind;
 use crate::reports::{self, DisplayEnv};
 use crate::sys::power::{CloseResult, Operation};
@@ -171,6 +172,20 @@ impl StateFile {
         }
     }
 
+    /// 鍵を持った状態で `cond` を確かめ、true のときだけ変えて書く。
+    fn update_if(&self, cond: impl FnOnce() -> bool, f: impl FnOnce(&mut GuardState)) {
+        let mut s = lock(&self.state);
+        if !cond() {
+            return;
+        }
+        f(&mut s);
+        if let Some(path) = &self.path
+            && let Err(e) = history::write_json(path, &*s)
+        {
+            warn!("状態ファイルを書けない: {e}");
+        }
+    }
+
     /// 別スレッドで書く。
     fn update_in_background(&self, f: impl FnOnce(&mut GuardState) + Send + 'static) {
         let me = self.clone();
@@ -181,19 +196,38 @@ impl StateFile {
 /// 一時停止。`path` が `None`（--simulate）なら書かない。
 #[derive(Clone)]
 struct PauseFile {
-    path: Option<PathBuf>,
     pause: Arc<Mutex<Pause>>,
+    /// 書き込みを 1 つのスレッドで順に行う（古い状態が後から書かれないように）
+    writer: Option<mpsc::Sender<Pause>>,
 }
 
 impl PauseFile {
-    fn set(&self, p: Pause) {
-        *lock(&self.pause) = p.clone();
-        if let Some(path) = self.path.clone() {
+    fn new(path: Option<PathBuf>, initial: Pause) -> Self {
+        let writer = path.map(|path| {
+            let (tx, rx) = mpsc::channel::<Pause>();
             spawn_quietly("pause-write", move || {
-                if let Err(e) = history::write_json(&path, &p) {
-                    warn!("一時停止の状態を書けない: {e}");
+                while let Ok(mut latest) = rx.recv() {
+                    // たまっていれば最後の状態だけを書く
+                    while let Ok(next) = rx.try_recv() {
+                        latest = next;
+                    }
+                    if let Err(e) = history::write_json(&path, &latest) {
+                        warn!("一時停止の状態を書けない: {e}");
+                    }
                 }
             });
+            tx
+        });
+        Self {
+            pause: Arc::new(Mutex::new(initial)),
+            writer,
+        }
+    }
+
+    fn set(&self, p: Pause) {
+        *lock(&self.pause) = p.clone();
+        if let Some(tx) = &self.writer {
+            let _ = tx.send(p);
         }
     }
 
@@ -214,6 +248,12 @@ struct App {
     pause: PauseFile,
     /// 閉じてから続行のやり直しを 1 回だけ素通しにする
     resume_once: Arc<AtomicBool>,
+    /// 閉じてから続行が進行中（同時に 1 つだけ）
+    close_running: Arc<AtomicBool>,
+    /// WM_QUERYENDSESSION の番号（期限切れの判定スレッドの記録を捨てるため）
+    query_seq: Arc<AtomicU64>,
+    /// 最後に知らせた設定の誤り（同じ誤りを何度も知らせない）
+    config_notice: Arc<Mutex<Option<String>>>,
     /// Guard で止めた候補と元の操作（WM_ENDSESSION で使う）
     blocked: Option<(Vec<Candidate>, Option<ShutdownKind>)>,
     report_path: Option<PathBuf>,
@@ -257,11 +297,11 @@ impl App {
                 path: None,
                 state: Arc::default(),
             },
-            pause: PauseFile {
-                path: None,
-                pause: Arc::default(),
-            },
+            pause: PauseFile::new(None, Pause::default()),
             resume_once: Arc::default(),
+            close_running: Arc::default(),
+            query_seq: Arc::default(),
+            config_notice: Arc::default(),
             blocked: None,
             report_path: None,
             attention: None,
@@ -346,16 +386,35 @@ impl App {
             let Some(path) = paths::config_file() else {
                 return;
             };
-            if !path.exists() {
-                if let Some(dir) = path.parent() {
-                    let _ = std::fs::create_dir_all(dir);
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            // ないときだけ雛形を書く（create_new：あれば何もしない。確かめてから書く間の上書きを避ける）
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut f) => {
+                    use std::io::Write as _;
+                    if let Err(e) = f.write_all(config::TEMPLATE.as_bytes()) {
+                        warn!("設定ファイルを作れない: {e}");
+                        return;
+                    }
                 }
-                if let Err(e) = std::fs::write(&path, config::TEMPLATE) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
                     warn!("設定ファイルを作れない: {e}");
                     return;
                 }
             }
-            if let Err(e) = std::process::Command::new("notepad.exe").arg(&path).spawn() {
+            // メモ帳はシステムフォルダーの絶対パスで起動する
+            let Some(notepad) = sys::shell::system_directory().map(|d| d.join("notepad.exe"))
+            else {
+                warn!("システムフォルダーが分からないので、メモ帳を起動しない");
+                return;
+            };
+            if let Err(e) = std::process::Command::new(notepad).arg(&path).spawn() {
                 warn!("メモ帳を起動できない: {e}");
             }
         });
@@ -685,23 +744,57 @@ impl App {
         cands: Vec<Candidate>,
         kind: Option<ShutdownKind>,
     ) {
+        let target = WindowRef::new(hwnd);
+        // 確認からやり直しまでを同時に 1 つだけにする（2 つ目の確認は出さない）
+        if self.close_running.swap(true, Ordering::SeqCst) {
+            let names = render::names_summary(&cands, self.lang, 3);
+            target.balloon(
+                self.lang.blocked_title(),
+                &self.lang.blocked_body(&names),
+                true,
+            );
+            return;
+        }
+        let running = Arc::clone(&self.close_running);
         let lang = self.lang;
-        let grace = Duration::from_secs(u64::from(lock(&self.config).close.grace_seconds));
+        let grace_secs = lock(&self.config).close.grace_seconds;
+        let grace = Duration::from_secs(u64::from(grace_secs));
         let resume_once = Arc::clone(&self.resume_once);
         let state = self.state.clone();
-        let target = WindowRef::new(hwnd);
         spawn_quietly("close-and-continue", move || {
-            let names: Vec<String> = render::unique_labels(&cands, lang)
-                .into_iter()
-                .map(|(l, _)| format!("・{l}"))
-                .collect();
+            /// 終わったら（途中で戻っても）進行中の印を下ろす
+            struct Done(Arc<AtomicBool>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _done = Done(running);
+            let profile = paths::user_profile();
+
+            // 呼び名ごとに、数とパスを示す（同じ名前の複数のプロセスも数で分かるように）
+            let mut lines: Vec<String> = Vec::new();
+            for (label, n) in render::unique_labels(&cands, lang) {
+                let path = cands
+                    .iter()
+                    .find(|c| render::candidate_label(c, lang) == label)
+                    .and_then(|c| c.exe_path.as_deref())
+                    .map(|p| mask_text(p, profile.as_deref()))
+                    .unwrap_or_default();
+                let count = if n > 1 {
+                    format!(" ×{n}")
+                } else {
+                    String::new()
+                };
+                lines.push(format!("・{label}{count}\n   {path}"));
+            }
             let op = match &kind {
                 Some(ShutdownKind::Restart) => Some(Operation::Restart),
                 Some(ShutdownKind::PowerOff) => Some(Operation::PowerOff),
                 _ => None,
             };
             let kind_text = op.map(|_| lang.kind(kind.as_ref().unwrap_or(&ShutdownKind::PowerOff)));
-            let question = lang.close_question(&names.join("\n"), kind_text.as_deref());
+            let question = lang.close_question(&lines.join("\n"), kind_text.as_deref(), grace_secs);
             if !window::ask_yes_no(&question, "ShutdownLens") {
                 info!("閉じてから続行：そのまま");
                 return;
@@ -715,7 +808,11 @@ impl App {
                 match sys::power::close_process(c.pid, path, c.created, grace) {
                     CloseResult::Closed | CloseResult::AlreadyGone => {}
                     CloseResult::Failed(e) => {
-                        warn!("閉じられない: pid {} {path}: {e}", c.pid);
+                        warn!(
+                            "閉じられない: pid {} {}: {e}",
+                            c.pid,
+                            mask_text(path, profile.as_deref())
+                        );
                         failed.push(render::candidate_label(c, lang));
                     }
                 }
@@ -732,6 +829,7 @@ impl App {
             match op {
                 Some(op) if !dry_run() => {
                     info!("閉じてから続行：{op:?} をやり直す");
+                    // 進行中は 1 つだけなので、この印を下ろせるのはこの処理だけ
                     resume_once.store(true, Ordering::SeqCst);
                     if let Err(e) = sys::power::initiate(op) {
                         resume_once.store(false, Ordering::SeqCst);
@@ -786,12 +884,15 @@ impl Handler for App {
 
         let inputs = Arc::clone(&self.inputs);
         let config_slot = Arc::clone(&self.config);
+        let config_notice = Arc::clone(&self.config_notice);
         let state = self.state.clone();
-        let fault = if self.simulate {
-            Fault::from_env()
-        } else {
-            None
-        };
+        let simulate = self.simulate;
+        let fault = if simulate { Fault::from_env() } else { None };
+        // 問い合わせごとの番号。期限を過ぎた判定スレッドが、後の記録を上書きしないように使う
+        let seq = self.query_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let current_seq = Arc::clone(&self.query_seq);
+        let received_at = now_ms();
+        let target = WindowRef::new(hwnd);
         // 問い合わせを受けた時刻から 1 秒。判定も、理由文の登録も、この中で終える。
         // 設定の読み込み・理由文の作成・状態ファイルの記録は判定スレッドで行う
         let deadline = start + guard::TIME_LIMIT;
@@ -801,6 +902,13 @@ impl Handler for App {
                 f.apply()?;
             }
             let loaded = config::load(paths::config_file().as_deref());
+            if let Some(err) = loaded.error {
+                // 設定が読めないときは止めない（既定値で止めると、off や ignore が効かなくなる）
+                let masked = mask_text(&err, paths::user_profile().as_deref());
+                notify_config_error_once(&config_notice, &masked, lang, target, simulate);
+                bail!("config.toml: {masked}");
+            }
+            *lock(&config_notice) = None;
             *lock(&config_slot) = loaded.config.clone();
             let inputs = lock(&inputs).clone();
             let mut findings = guard::collect(&inputs, &loaded.config)?;
@@ -809,17 +917,20 @@ impl Handler for App {
                 .into_iter()
                 .map(|(l, _)| l)
                 .collect();
-            state.update(|s| {
-                s.query = Some(QueryRecord {
-                    at: now_ms(),
-                    lparam,
-                    decision: QueryDecision::Checking,
-                    detail: String::new(),
-                    candidates,
-                });
-                s.end = None;
-                s.closed_and_continued = false;
-            });
+            state.update_if(
+                || current_seq.load(Ordering::SeqCst) == seq && Instant::now() < deadline,
+                |s| {
+                    s.query = Some(QueryRecord {
+                        at: received_at,
+                        lparam,
+                        decision: QueryDecision::Checking,
+                        detail: String::new(),
+                        candidates,
+                    });
+                    s.end = None;
+                    s.closed_and_continued = false;
+                },
+            );
             Ok(findings)
         });
 
@@ -921,6 +1032,29 @@ impl Handler for App {
     }
 }
 
+/// 設定の誤りを、同じ内容なら 1 回だけトレイ通知で知らせる（別スレッドで出す）。
+fn notify_config_error_once(
+    notice: &Mutex<Option<String>>,
+    masked: &str,
+    lang: Lang,
+    target: WindowRef,
+    simulate: bool,
+) {
+    let mut last = lock(notice);
+    if last.as_deref() == Some(masked) {
+        return;
+    }
+    *last = Some(masked.to_string());
+    warn!("設定ファイルを読めない（読めるまで止めない）: {masked}");
+    if simulate {
+        return;
+    }
+    let body = lang.config_error_body(masked);
+    spawn_quietly("config-notice", move || {
+        target.balloon(lang.config_error_title(), &body, true);
+    });
+}
+
 /// Run キーに書くコマンド（自分の exe を引用符で囲む）。
 fn autostart_command() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
@@ -949,11 +1083,14 @@ pub fn run(lang: Lang, version: &'static str) -> Result<()> {
     // ウィンドウを作る前に読む（このときはまだシャットダウンの問い合わせは来ない）
     let loaded = config::load(paths::config_file().as_deref());
     if let Some(err) = &loaded.error {
-        warn!("設定ファイルを読めない: {err}");
+        // エラー文には設定の行がそのまま入るので、ユーザー名を伏せてから出す
+        let masked = mask_text(err, paths::user_profile().as_deref());
+        warn!("設定ファイルを読めない（読めるまで止めない）: {masked}");
         app.startup_notices.push((
             lang.config_error_title().into(),
-            lang.config_error_body(err),
+            lang.config_error_body(&masked),
         ));
+        *lock(&app.config_notice) = Some(masked);
     }
     let learned_path = paths::learned_file();
     let mut learned: Learned = learned_path
@@ -1034,15 +1171,12 @@ pub fn run(lang: Lang, version: &'static str) -> Result<()> {
         })),
     };
     app.state.update(|_| {});
-    app.pause = PauseFile {
-        pause: Arc::new(Mutex::new(
-            paths::pause_file()
-                .as_deref()
-                .and_then(history::read_json)
-                .unwrap_or_default(),
-        )),
-        path: paths::pause_file(),
-    };
+    let pause_path = paths::pause_file();
+    let saved_pause: Pause = pause_path
+        .as_deref()
+        .and_then(history::read_json)
+        .unwrap_or_default();
+    app.pause = PauseFile::new(pause_path, saved_pause);
     *lock(&app.inputs) = inputs;
     *lock(&app.config) = loaded.config;
     app.icons = Some(Icons::new());

@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -18,18 +19,23 @@ use crate::time::Timestamp;
 // ---- ファイルの読み書き ----
 
 /// JSON を一時ファイルに書いて FlushFileBuffers してから置き換える。
+/// 一時ファイルの名前は呼び出しごとに変える（同時に書いても互いの一時ファイルを壊さない）。
 pub fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp");
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{n}.tmp", std::process::id()));
     {
         let mut f = File::create(&tmp)?;
         serde_json::to_writer_pretty(&mut f, value)?;
         f.write_all(b"\n")?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, path)
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 /// JSON を読む。ないか読めなければ `None`。
@@ -440,7 +446,18 @@ mod tests {
         let s = state(Some("2026-12-15T04:19:52Z"), Some("2026-12-15T04:19:58Z"));
         write_json(&path, &s).unwrap();
         assert_eq!(read_json::<GuardState>(&path), Some(s));
-        assert!(!path.with_extension("tmp").exists());
+        // 一時ファイルが残っていない
+        let leftovers = fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
         assert_eq!(read_json::<GuardState>(&dir.join("none.json")), None);
         fs::remove_dir_all(&dir).unwrap();
     }

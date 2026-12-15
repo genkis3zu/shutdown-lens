@@ -738,8 +738,8 @@ Data folder: %LOCALAPPDATA%\\ShutdownLens (no network access)
 
     pub fn config_error_body(self, detail: &str) -> String {
         match self {
-            Lang::Ja => format!("既定の設定で動いています。\n{detail}"),
-            Lang::En => format!("Using the default settings.\n{detail}"),
+            Lang::Ja => format!("直すまで、シャットダウンは止めません。\n{detail}"),
+            Lang::En => format!("Shutdowns will not be held until it is fixed.\n{detail}"),
         }
     }
 
@@ -772,19 +772,28 @@ Data folder: %LOCALAPPDATA%\\ShutdownLens (no network access)
         }
     }
 
-    pub fn close_question(self, names: &str, kind: Option<&str>) -> String {
+    /// 閉じてから続行の確認。強制終了することと、保存していない作業が失われうることを必ず書く。
+    pub fn close_question(self, names: &str, kind: Option<&str>, grace_secs: u32) -> String {
+        let warning = match self {
+            Lang::Ja => format!(
+                "ウィンドウのあるものには閉じるよう頼み、{grace_secs} 秒たっても残っていれば強制終了します。ウィンドウのないものはすぐ強制終了します。保存していない作業は失われます。"
+            ),
+            Lang::En => format!(
+                "Windows are asked to close; anything still running after {grace_secs} s, and anything without a window, is force-quit. Unsaved work will be lost."
+            ),
+        };
         match (self, kind) {
             (Lang::Ja, Some(k)) => format!(
-                "シャットダウンを止めました。\n\n{names}\n\nこれらを閉じてから、{k}しますか？"
+                "シャットダウンを止めました。\n\n{names}\n\nこれらを閉じてから、{k}しますか？\n\n{warning}"
             ),
             (Lang::Ja, None) => format!(
-                "シャットダウンを止めました。\n\n{names}\n\nこれらを閉じますか？（シャットダウンはやり直しません）"
+                "シャットダウンを止めました。\n\n{names}\n\nこれらを閉じますか？（シャットダウンはやり直しません）\n\n{warning}"
             ),
             (Lang::En, Some(k)) => {
-                format!("Shutdown was held.\n\n{names}\n\nClose these, then {k}?")
+                format!("Shutdown was held.\n\n{names}\n\nClose these, then {k}?\n\n{warning}")
             }
             (Lang::En, None) => format!(
-                "Shutdown was held.\n\n{names}\n\nClose these? (The shutdown will not be restarted.)"
+                "Shutdown was held.\n\n{names}\n\nClose these? (The shutdown will not be restarted.)\n\n{warning}"
             ),
         }
     }

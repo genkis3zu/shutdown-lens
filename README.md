@@ -117,6 +117,8 @@ cargo deny check
 | `%LOCALAPPDATA%\ShutdownLens\pause.json` | 一時停止の状態 |
 | `%LOCALAPPDATA%\ShutdownLens\autostart-asked` | 自動起動をすでに聞いたことの印 |
 | `%APPDATA%\ShutdownLens\config.toml` | 設定（「設定ファイルを開く」を使ったときだけ） |
+
+これらは手元で使うためのファイルで、実際のパス（ユーザー名を含む）がそのまま入っています。人に見せるときは、レポートの「フォーラムや AI に貼る用」の欄や `history` の表示を使ってください（ユーザー名を伏せてあります）。
 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` の `ShutdownLens` | 自動起動（選んだときだけ） |
 
 ## 消し方
