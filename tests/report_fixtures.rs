@@ -34,7 +34,10 @@ fn stuck_2026_12_15() {
             forced_off_at,
         } => {
             // 電源ボタン 13:30:33 まで約 10 分 42 秒
-            assert_eq!(jst(forced_off_at.expect("PowerButtonTimestamp")), "2026-12-15 13:30:33");
+            assert_eq!(
+                jst(forced_off_at.expect("PowerButtonTimestamp")),
+                "2026-12-15 13:30:33"
+            );
             assert_eq!(stuck_secs, 641);
         }
         other => panic!("止まった判定になっていない: {other:?}"),
@@ -86,7 +89,12 @@ fn freeze_2026_11_28() {
 #[test]
 fn normal_day() {
     let r = load("normal.xml");
-    assert_eq!(r.outcome, Outcome::Normal { duration_secs: Some(31) });
+    assert_eq!(
+        r.outcome,
+        Outcome::Normal {
+            duration_secs: Some(31)
+        }
+    );
     assert!(!r.needs_attention());
     let start = r.start.as_ref().expect("1074");
     assert_eq!(jst(start.time), "2026-12-13 22:54:52");
@@ -111,7 +119,13 @@ fn normal_day() {
 #[test]
 fn key_time_is_stable_per_shutdown() {
     let r = load("2026-12-15-stuck.xml");
-    assert_eq!(JST.to_local(r.key_time().unwrap()).file_stamp(), "20261215-131951");
+    assert_eq!(
+        JST.to_local(r.key_time().unwrap()).file_stamp(),
+        "20261215-131951"
+    );
     let r = load("2026-11-28-freeze.xml");
-    assert_eq!(JST.to_local(r.key_time().unwrap()).file_stamp(), "20261128-220252");
+    assert_eq!(
+        JST.to_local(r.key_time().unwrap()).file_stamp(),
+        "20261128-220252"
+    );
 }

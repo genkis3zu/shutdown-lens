@@ -149,7 +149,11 @@ mod tests {
         assert_eq!(e.channel, "System");
         assert_eq!(e.record_id, 262_469);
         assert_eq!(e.data("ShutdownDuration"), Some("5000"));
-        assert!(e.data("ProcessImageFileNameWin32").unwrap().ends_with("python.exe"));
+        assert!(
+            e.data("ProcessImageFileNameWin32")
+                .unwrap()
+                .ends_with("python.exe")
+        );
         assert_eq!(e.data("Missing"), None);
     }
 
@@ -183,12 +187,18 @@ mod tests {
         let bad_id = WINSRVEXT_100.replace("<EventID>100<", "<EventID>x<");
         assert!(matches!(
             parse_event(&bad_id),
-            Err(ParseError::BadValue { field: "EventID", .. })
+            Err(ParseError::BadValue {
+                field: "EventID",
+                ..
+            })
         ));
         let bad_time = WINSRVEXT_100.replace("2026-12-15T04", "2026-12-15X04");
         assert!(matches!(
             parse_event(&bad_time),
-            Err(ParseError::BadValue { field: "TimeCreated", .. })
+            Err(ParseError::BadValue {
+                field: "TimeCreated",
+                ..
+            })
         ));
     }
 }

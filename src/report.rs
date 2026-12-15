@@ -84,9 +84,13 @@ impl Default for Options {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// 6006 まで進んだ。1074 がない（電源ボタンなど）ときは所要時間が分からない
-    Normal { duration_secs: Option<i64> },
+    Normal {
+        duration_secs: Option<i64>,
+    },
     /// 6006 まで進んだが閾値を超えた
-    Slow { duration_secs: i64 },
+    Slow {
+        duration_secs: i64,
+    },
     /// 1074 の後に 6006 がなく、今回の起動で 41 / 6008
     Stuck {
         /// 1074 から強制終了（分からなければ今回の起動）までの秒数
@@ -393,7 +397,10 @@ fn classify_kind(param5: &str) -> ShutdownKind {
 fn collect_findings(events: &[&Event], report: &mut Report) {
     for e in events {
         if e.is(WINSRVEXT, PROCESS_DELAYED_SHUTDOWN) {
-            let path = e.data("ProcessImageFileNameWin32").unwrap_or_default().trim();
+            let path = e
+                .data("ProcessImageFileNameWin32")
+                .unwrap_or_default()
+                .trim();
             if path.is_empty() {
                 continue;
             }
@@ -510,7 +517,12 @@ mod tests {
     }
 
     fn crash(time: &str) -> Event {
-        ev(KERNEL_POWER, KERNEL_POWER_LOST, time, &[("PowerButtonTimestamp", "0")])
+        ev(
+            KERNEL_POWER,
+            KERNEL_POWER_LOST,
+            time,
+            &[("PowerButtonTimestamp", "0")],
+        )
     }
 
     #[test]
@@ -540,7 +552,12 @@ mod tests {
             boot("2026-12-02T00:00:00Z"),
         ];
         let r = analyze(&events, &Options::default());
-        assert_eq!(r.outcome, Outcome::Normal { duration_secs: None });
+        assert_eq!(
+            r.outcome,
+            Outcome::Normal {
+                duration_secs: None
+            }
+        );
         assert_eq!(r.end_at, Some(t("2026-12-01T10:00:00Z")));
     }
 
@@ -580,8 +597,18 @@ mod tests {
             boot("2026-12-02T00:00:00Z"),
         ];
         let r = analyze(&events, &Options::default());
-        assert_eq!(r.outcome, Outcome::Normal { duration_secs: Some(60) });
-        let r = analyze(&events, &Options { slow_threshold_secs: 59 });
+        assert_eq!(
+            r.outcome,
+            Outcome::Normal {
+                duration_secs: Some(60)
+            }
+        );
+        let r = analyze(
+            &events,
+            &Options {
+                slow_threshold_secs: 59,
+            },
+        );
         assert_eq!(r.outcome, Outcome::Slow { duration_secs: 60 });
     }
 
@@ -615,7 +642,12 @@ mod tests {
             boot("2026-12-02T07:00:00Z"),
         ];
         let r = analyze(&events, &Options::default());
-        assert_eq!(r.outcome, Outcome::Normal { duration_secs: Some(20) });
+        assert_eq!(
+            r.outcome,
+            Outcome::Normal {
+                duration_secs: Some(20)
+            }
+        );
         assert_eq!(r.start.unwrap().kind, ShutdownKind::PowerOff);
     }
 
@@ -643,7 +675,10 @@ mod tests {
                 WINSRVEXT,
                 PROCESS_DELAYED_SHUTDOWN,
                 time,
-                &[("ProcessImageFileNameWin32", path), ("ShutdownDuration", ms)],
+                &[
+                    ("ProcessImageFileNameWin32", path),
+                    ("ShutdownDuration", ms),
+                ],
             )
         };
         let events = [
@@ -679,7 +714,10 @@ mod tests {
 
     #[test]
     fn strip_suffix_only_when_it_is_the_computer() {
-        assert_eq!(strip_computer_suffix("C:\\a.exe (TEST-PC)", "test-pc"), "C:\\a.exe");
+        assert_eq!(
+            strip_computer_suffix("C:\\a.exe (TEST-PC)", "test-pc"),
+            "C:\\a.exe"
+        );
         assert_eq!(
             strip_computer_suffix("C:\\a (x86)\\b.exe", "TEST-PC"),
             "C:\\a (x86)\\b.exe"
