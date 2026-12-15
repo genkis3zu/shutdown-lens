@@ -51,6 +51,7 @@ Windows のシャットダウン・再起動が「止まる／終わらない」
 - `lParam` に `ENDSESSION_CRITICAL` が立っている（止められない／止めてはいけない）
 - `lParam` に `ENDSESSION_LOGOFF` が立っている（サインアウト。対象はシャットダウンと再起動だけにする）
 - `lParam` に `ENDSESSION_CLOSEAPP` が立っている（インストーラーの Restart Manager などが、アプリを閉じるよう求めている）
+- 直近 1074 を読めない、または中身を解釈できない（Windows Update の再起動かを確かめられないので、判定のエラーとして素通し）
 - 直近 1074 の発行元が Windows Update 系（`MoUsoCoreWorker.exe`、`MoNotificationUx.exe` の計画済み理由コード、`TrustedInstaller.exe`）で、設定 `block_on_update_restart = false`（既定）
 - モードが `notify` または `off`
 - 判定処理が時間切れ（4.6）・エラー・panic
@@ -327,6 +328,7 @@ exe の作り方で行うこと
 ## 9. 既知の限界（README にも書く）
 
 - 閉じてから続行の `WM_CLOSE` は、ウィンドウの持ち主を確かめた直後に送るが、その間にウィンドウが閉じられてハンドルが別のウィンドウに使い回される可能性はゼロにできない（Windows の仕組みの限界）
+- 閉じてから続行で、新しい問い合わせが来ていないことを確かめてからやり直すまでの、ごく短い間に別の問い合わせが来る競合は残る
 - Guard の 1 秒の期限は、理由文の登録（`ShutdownBlockReasonCreate`）など OS の呼び出しそのものを途中で打ち切れない。呼び出しから戻った時点で期限を過ぎていれば、取り消して素通しする
 - カーネルやドライバーが原因で固まる場合は元に戻せない。次回起動時のレポートのみ
 - `ENDSESSION_CRITICAL` や強制シャットダウン（`shutdown /f` 等）は止められない

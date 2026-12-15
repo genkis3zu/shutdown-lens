@@ -436,7 +436,7 @@ impl App {
         let started_ms = now_ms() - elapsed.as_millis() as i64;
         info!(
             "WM_QUERYENDSESSION lParam=0x{lparam:08X}: 素通し（{}）{} ms",
-            self.lang.pass_reason(&pass),
+            self.lang.pass_reason(&pass).replace(['\r', '\n'], " "),
             elapsed.as_millis()
         );
         // 判定スレッドが書いた「判定中」を、最終の判定で書き直す（待たない）
@@ -938,7 +938,8 @@ impl Handler for App {
                 // 設定が読めないときは止めない（既定値で止めると、off や ignore が効かなくなる）
                 let masked = mask_text(&err, paths::user_profile().as_deref());
                 notify_config_error_once(&config_notice, &masked, lang, target, simulate);
-                bail!("config.toml: {masked}");
+                // 判定の理由としてログに出るので 1 行にする
+                bail!("config.toml: {}", masked.replace(['\r', '\n'], " "));
             }
             *lock(&config_notice) = None;
             *lock(&config_slot) = loaded.config.clone();
@@ -1018,13 +1019,19 @@ impl Handler for App {
         if !self.simulate {
             let (tx, rx) = mpsc::channel();
             let state = self.state.clone();
+            // この WM_ENDSESSION は、いまの番号の問い合わせのもの。遅れて書くときに次の問い合わせが来ていたら書かない
+            let seq = self.query_seq.load(Ordering::SeqCst);
+            let current = Arc::clone(&self.query_seq);
             spawn_quietly("state-end", move || {
-                state.update(|s| {
-                    s.end = Some(EndRecord {
-                        at: now_ms(),
-                        ending,
-                    });
-                });
+                state.update_if(
+                    || current.load(Ordering::SeqCst) == seq,
+                    |s| {
+                        s.end = Some(EndRecord {
+                            at: now_ms(),
+                            ending,
+                        });
+                    },
+                );
                 let _ = tx.send(());
             });
             let _ = rx.recv_timeout(END_WRITE_WAIT);

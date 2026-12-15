@@ -73,10 +73,12 @@ pub fn read_recent(days: u32) -> Result<Vec<Event>, ReadError> {
 
 /// 直近 `within_ms` ミリ秒の 1074（シャットダウン開始）のうち、いちばん新しいもの。
 /// Guard が Windows Update による再起動かどうかを見るのに使う（1 秒の制限内で呼ぶので 1 件だけ読む）。
-pub fn latest_shutdown_start(within_ms: u64) -> Result<Option<Event>, ReadError> {
+/// 読めたが中身を解釈できなかったときもエラーにする（「なし」として扱うと、Windows Update の再起動かを
+/// 確かめられないまま止めてしまうため。フェイルオープン）。
+pub fn latest_shutdown_start(within_ms: u64) -> anyhow::Result<Option<Event>> {
     let query = latest_start_query(within_ms);
-    let xmls = sys::evt::query_xml("System", &query, Order::NewestFirst, 1)?;
-    Ok(xmls.first().and_then(|x| parse_event(x).ok()))
+    let xmls = sys::evt::query_xml("System", &query, Order::NewestFirst, 1).map_err(ReadError)?;
+    Ok(xmls.first().map(|x| parse_event(x)).transpose()?)
 }
 
 fn latest_start_query(within_ms: u64) -> String {
