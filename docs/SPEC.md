@@ -1,6 +1,6 @@
-# ShutdownLens 仕様書 v0.1（ドラフト）
+# ShutdownLens 仕様書（v0.4）
 
-最終更新: 2026-12-15
+最終更新: 2026-12-22
 
 ## 1. 目的
 
@@ -145,7 +145,7 @@ Windows のシャットダウン・再起動が「止まる／終わらない」
 
 - **今シャットダウンしたら止まる？**（トレイメニュー／`shutdown-lens check`）：現時点で 4.4 に該当するプロセスを一覧表示
 - **一時停止**：次の 1 回だけ／今日だけ Guard を無効化
-- **CLI**：`check` `report --last` `history` `doctor`（環境診断）`--uninstall`
+- **CLI**：`check` `report [--open] [--out <file>]` `history` `doctor`（状態と設定。4.8）`--uninstall` `--help` `--version`。`report` が扱うのは前回のシャットダウンだけ（`--last` は書いても同じ動き）
 - **`--simulate`**（開発・確認用）：自分のウィンドウに `WM_QUERYENDSESSION` を送り、Guard が止めるか素通しするか、理由文、かかった時間を表示する。本物のシャットダウンは起こさない。`--critical` / `--logoff` で `lParam` を変えられる。環境変数 `SHUTDOWN_LENS_FAULT=delay|panic|error` で判定処理にわざと失敗を入れ、素通しすることを確かめられる（`--simulate` のときだけ有効）
 
 ### 4.6 トレイ UI
@@ -264,9 +264,9 @@ Windows のシャットダウン・再起動が「止まる／終わらない」
 | 権限 | 管理者権限不要（マニフェスト `asInvoker`）。ドライバー・サービスは入れない |
 | 通信 | ネットワーク通信なし。HTTP 系クレートを依存に入れない（`cargo-deny` で禁止） |
 | データ収集 | テレメトリなし。データはすべてローカル |
-| 負荷 | 常駐メモリ 15MB 以下、待機時 CPU ほぼ 0（ポーリングしない、イベント駆動） |
+| 負荷 | 常駐メモリ 15MB 以下、待機時 CPU ほぼ 0（ポーリングしない、イベント駆動）。v0.4.0 を作者の PC で測った値：ワーキングセット 12.0MB、待機中の 20 秒間の CPU 時間 0 ms（2026-12-22） |
 | 多重起動 | 名前付き mutex で 1 つだけ。新しい版を起動したら古い常駐と入れ替わる（4.8） |
-| アンインストール | exe と `%LOCALAPPDATA%\ShutdownLens` を消し、Run キーを消せば完全に消える。`--uninstall` で Run キー削除 |
+| アンインストール | exe と `%LOCALAPPDATA%\ShutdownLens`、`%APPDATA%\ShutdownLens`（設定ファイルを作ったときだけある）を消し、Run キーを消せば完全に消える。`--uninstall` で Run キー削除 |
 | 言語 | 日本語・英語（OS の UI 言語で自動選択） |
 | 対応 OS | Windows 10 22H2 / Windows 11（x64、ARM64 は v1.0 以降） |
 
@@ -333,7 +333,7 @@ src/
   - `ENDSESSION_CRITICAL` 相当、Windows Update 再起動では止めないこと
   - 判定処理にわざと遅延・panic を入れ、素通しすること（フェイルオープンの確認）
 - **ウイルス対策ソフト**：Microsoft Defender と Norton で誤検知されないか、リリースごとに確認（8.1）
-- CI：`cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test`、`cargo deny check`、`cargo audit`
+- CI：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`、`cargo deny check`（既知の脆弱性と取り下げられた版の確認も `cargo deny check` の advisories で行うので、`cargo audit` は別には動かさない）
 
 ## 8. 配布と信頼
 
@@ -388,8 +388,11 @@ exe の作り方で行うこと
 | v0.1 | Report（起動時レポート、CLI、HTML）。シャットダウンに触れないので安全 | 1 週目 |
 | v0.2 | Guard（検出 → 理由文 → キャンセルで復帰）＋トレイ | 2 週目 |
 | v0.3 | 閉じてから続行、履歴、学習リスト、一時停止、日英対応、設定 | 3 週目 |
-| v0.4 | 版と設定の表示、新しい版への入れ替え、配布の準備（zip・SHA256・winget マニフェスト・CI とリリースの下書き）、VM 結合テストの手順 | 4 週目 |
-| v1.0 | 署名、winget への申請、VM での結合テストの実施、英語 README の仕上げ | 5 週目 |
+| v0.4 | 版と設定の表示、新しい版への入れ替え、配布の準備（zip・SHA256・winget マニフェスト・CI とリリースの下書き）、VM 結合テストの手順 | 4 週目（2026-12-17 に v0.4.0 を公開） |
+| v0.4.x | v0.4 の仕上げ。新しい機能は足さない。文書と実装の食い違いを直す、英語 README を日本語と同じ内容にする、作者の PC で常用して見つかった点を直す | v1.0 の前 |
+| v1.0 | 署名、winget への申請、VM での結合テストの実施 | 未定 |
+
+2026-12-22 決定：v0.4.0 の次にすぐ v1.0 へは進まず、v0.4 のまま開発を続けて仕上げる（v0.4.x）。
 
 ## 11. 未決事項
 
