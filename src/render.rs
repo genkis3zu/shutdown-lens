@@ -653,28 +653,64 @@ fn fit_utf16(text: String, max: usize) -> String {
     out
 }
 
+/// `check` の 1 行。呼び名・理由・exe のパスがすべて同じ候補をまとめたもの（SPEC 4.5）。
+struct CheckRow<'a> {
+    label: String,
+    why: crate::detect::Why,
+    exe_path: Option<&'a str>,
+    pids: Vec<u32>,
+}
+
+/// 同じ候補を 1 行にまとめる。並びは最初に出た順。
+fn check_rows<'a>(cands: impl Iterator<Item = &'a Candidate>, lang: Lang) -> Vec<CheckRow<'a>> {
+    let mut rows: Vec<CheckRow<'a>> = Vec::new();
+    for c in cands {
+        let label = candidate_label(c, lang);
+        let exe_path = c.exe_path.as_deref();
+        match rows
+            .iter_mut()
+            .find(|r| r.label == label && r.why == c.why && r.exe_path == exe_path)
+        {
+            Some(row) => row.pids.push(c.pid),
+            None => rows.push(CheckRow {
+                label,
+                why: c.why,
+                exe_path,
+                pids: vec![c.pid],
+            }),
+        }
+    }
+    rows
+}
+
 /// `check` コマンドの表示。
 pub fn check_text(cands: &[Candidate], lang: Lang, user_profile: Option<&str>) -> String {
     let mut out = String::new();
     for blocking in [true, false] {
         let level = if blocking { Level::Block } else { Level::Watch };
-        let group: Vec<&Candidate> = cands.iter().filter(|c| c.level == level).collect();
+        let rows = check_rows(cands.iter().filter(|c| c.level == level), lang);
         let _ = writeln!(out, "## {}", lang.check_heading(blocking));
-        if group.is_empty() {
+        if rows.is_empty() {
             let _ = writeln!(out, "- {}", lang.none_found());
         }
-        for c in group {
-            let path = c
+        for row in rows {
+            let path = row
                 .exe_path
-                .as_deref()
                 .map(|p| mask_text(p, user_profile))
                 .unwrap_or_default();
+            let count = if row.pids.len() > 1 {
+                format!(" ×{}", row.pids.len())
+            } else {
+                String::new()
+            };
+            let pids: Vec<String> = row.pids.iter().map(u32::to_string).collect();
             let _ = writeln!(
                 out,
-                "- {}  [{}]  pid {}\n  {}",
-                candidate_label(c, lang),
-                lang.why_tag(c.why),
-                c.pid,
+                "- {}{}  [{}]  pid {}\n  {}",
+                row.label,
+                count,
+                lang.why_tag(row.why),
+                pids.join(", "),
                 path
             );
         }
@@ -874,6 +910,48 @@ mod tests {
         assert!(s.contains("- watcher（node.exe）"), "{s}");
         let empty = check_text(&[], Lang::En, None);
         assert_eq!(empty.matches("- None").count(), 2);
+    }
+
+    #[test]
+    fn check_text_merges_the_same_process_into_one_line() {
+        let with = |pid: u32, f: &dyn Fn(&mut Candidate)| {
+            let mut c = cand(Some("server-pdf"), "node.exe", None, Level::Watch);
+            c.pid = pid;
+            f(&mut c);
+            c
+        };
+        let cands = [
+            with(10, &|_| {}),
+            with(11, &|_| {}),
+            // exe の場所が違う → まとめない
+            with(12, &|c| c.exe_path = Some("D:\\other\\node.exe".into())),
+            // 段が違う → 別の見出しの下
+            with(13, &|c| {
+                c.level = Level::Block;
+                c.why = crate::detect::Why::Record;
+            }),
+            // 理由が違う → まとめない
+            with(14, &|c| {
+                c.level = Level::Block;
+                c.why = crate::detect::Why::Child;
+            }),
+            // 間に別のものを挟んでも、最初に出た行にまとまる
+            with(15, &|_| {}),
+        ];
+        let s = check_text(&cands, Lang::Ja, Some("C:\\Users\\taro"));
+        let expected = format!(
+            "## {}\n\
+             - server-pdf（node.exe）  [記録あり]  pid 13\n  %USERPROFILE%\\x\\node.exe\n\
+             - server-pdf（node.exe）  [止める対象の子]  pid 14\n  %USERPROFILE%\\x\\node.exe\n\
+             \n\
+             ## {}\n\
+             - server-pdf（node.exe） ×3  [記録なし]  pid 10, 11, 15\n  %USERPROFILE%\\x\\node.exe\n\
+             - server-pdf（node.exe）  [記録なし]  pid 12\n  D:\\other\\node.exe\n\
+             \n",
+            Lang::Ja.check_heading(true),
+            Lang::Ja.check_heading(false),
+        );
+        assert_eq!(s, expected);
     }
 
     fn ts(s: &str) -> Timestamp {

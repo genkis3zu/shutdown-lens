@@ -21,7 +21,7 @@ pub enum Command {
     Uninstall,
     /// シャットダウンの履歴を表示する
     History,
-    /// 動作環境を診断する
+    /// 状態と設定を表示する（常駐の版、効いている設定、動作環境）
     Doctor,
     Help,
     Version,
