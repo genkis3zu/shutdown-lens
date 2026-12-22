@@ -12,7 +12,7 @@
 
 ## 対象
 
-- `main` ブランチの最新のコード（まだ正式なリリースはありません）
+- `main` ブランチの最新のコードと、最新のリリース（v0.4 は正式リリース前の版で、署名はまだありません）
 - 特に重要なもの
   - シャットダウンを妨げ続けてしまう不具合（「フェイルオープン」の原則に反するもの）
   - 他のプロセスの情報（コマンドライン、パス）やイベントログの内容が、レポート（HTML）や理由文を通じて悪用できるもの
@@ -23,7 +23,7 @@
 - 管理者権限を要求しません（マニフェストは `asInvoker`）
 - ネットワーク通信をしません。通信するクレートは `cargo deny` で禁止しています（`deny.toml`）
 - `unsafe` は `src/sys/` の中だけで使います
-- データはすべて `%LOCALAPPDATA%\ShutdownLens` に置きます
+- データはすべてあなたの PC の中に置きます（`%LOCALAPPDATA%\ShutdownLens` と、設定ファイルの `%APPDATA%\ShutdownLens`）
 
 ---
 
@@ -31,4 +31,4 @@
 
 Please do not open a public issue. Use GitHub's private reporting instead: open the **Security** tab of this repository and choose **Report a vulnerability**. Include steps to reproduce and the impact.
 
-Only the latest `main` branch is supported; there is no release yet.
+Only the latest `main` branch and the latest release are supported (v0.4 is a pre-1.0 release and is not signed yet).
