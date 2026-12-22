@@ -328,7 +328,7 @@ Windows のシャットダウン・再起動が止まりそうなときに名前
   shutdown-lens --simulate      シャットダウンの問い合わせを自分に送り、止めるかを確かめます
       --critical / --logoff     問い合わせの種類を変える
   shutdown-lens history         シャットダウンの履歴を表示します
-  shutdown-lens doctor          動作環境を診断します
+  shutdown-lens doctor          状態と設定を表示します（常駐の版、効いている設定、動作環境）
   shutdown-lens --uninstall     Windows の起動時の自動開始を解除します
   shutdown-lens --help          この説明
   shutdown-lens --version       版を表示
@@ -349,7 +349,7 @@ Usage:
   shutdown-lens --simulate      Sends a shutdown query to itself and shows whether it would hold
       --critical / --logoff     Change the kind of query
   shutdown-lens history         Shows the shutdown history
-  shutdown-lens doctor          Checks the environment
+  shutdown-lens doctor          Shows status and settings (running version, settings in effect, environment)
   shutdown-lens --uninstall     Removes ShutdownLens from Windows startup
   shutdown-lens --help          Show this help
   shutdown-lens --version       Show the version
