@@ -52,7 +52,7 @@ The English version is [at the bottom](#english).
 |---|---|
 | `shutdown-lens` | 常駐する（トレイ）。前回のシャットダウンに問題があれば通知する。初回だけ、Windows の起動時に自動で開始するか聞く |
 | `shutdown-lens report [--open] [--out <file>]` | 前回のシャットダウンのレポートを表示し、HTML を保存する |
-| `shutdown-lens check` | 今シャットダウンしたら止めるプロセスと、見張っているプロセスを、理由付きで一覧にする |
+| `shutdown-lens check` | 今シャットダウンしたら止めるプロセスと、見張っているプロセスを、理由付きで一覧にする（同じものは 1 行にまとめ、`×3` のように数を付ける） |
 | `shutdown-lens history` | シャットダウンの履歴を表示する |
 | `shutdown-lens doctor` | 状態と設定を表示する（動いている常駐の版と場所、効いている設定と既定値から変えたもの、イベントログ、自動起動、高速スタートアップなど） |
 | `shutdown-lens --simulate [--critical\|--logoff]` | シャットダウンの問い合わせを自分のウィンドウに送り、止めるかを確かめる（本物のシャットダウンは起きない） |
@@ -250,7 +250,7 @@ Requirements: Windows 10 22H2 or Windows 11 (x64).
 |---|---|
 | `shutdown-lens` | Stay in the tray. Notifies you if the last shutdown had a problem. The first time, asks whether to start with Windows |
 | `shutdown-lens report [--open] [--out <file>]` | Show the report on the last shutdown and save the HTML |
-| `shutdown-lens check` | List the processes that would hold a shutdown now and the ones being watched, with the reason for each |
+| `shutdown-lens check` | List the processes that would hold a shutdown now and the ones being watched, with the reason for each (identical ones share a line, with a count such as `×3`) |
 | `shutdown-lens history` | Show the shutdown history |
 | `shutdown-lens doctor` | Show status and settings (version and location of the running tray app, settings in effect and which differ from the defaults, event log, start with Windows, fast startup) |
 | `shutdown-lens --simulate [--critical\|--logoff]` | Send a shutdown query to its own window and show the decision (no real shutdown happens) |
