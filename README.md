@@ -90,8 +90,8 @@ grace_seconds = 5             # 閉じてから続行で、強制終了するま
 署名していないので、初めて起動するときに「Windows によって PC が保護されました」と出ることがあります（［詳細情報］→［実行］）。ウイルス対策ソフトに止められることもあります。落とした zip が本物かは、次のどちらかで確かめられます。
 
 ```powershell
-Get-FileHash shutdown-lens-0.4.0-x64.zip -Algorithm SHA256   # リリースの SHA256SUMS.txt と比べる
-gh attestation verify shutdown-lens-0.4.0-x64.zip --repo genkis3zu/shutdown-lens   # GitHub Actions がこのリポジトリのソースからビルドしたことを確かめる
+Get-FileHash shutdown-lens-0.4.1-x64.zip -Algorithm SHA256   # リリースの SHA256SUMS.txt と比べる
+gh attestation verify shutdown-lens-0.4.1-x64.zip --repo genkis3zu/shutdown-lens   # GitHub Actions がこのリポジトリのソースからビルドしたことを確かめる
 ```
 
 **版を上げる**：新しい exe を起動すると、動いている古い版は終了し、新しい版に入れ替わります（トレイ通知で知らせます）。古い exe が Windows の起動時に開始するよう登録されていたら、その登録も新しい exe に移します。同じ場所の exe を上書きするときは、先にトレイから「終了」してください（動いている exe は上書きできません）。今動いている版は、トレイアイコンにマウスを載せる、メニューの先頭の行、「状態と設定」、`shutdown-lens doctor` のどれでも分かります。
@@ -234,8 +234,8 @@ After you cancel, it asks whether to **close and continue**. "Yes" closes those 
 The exe is not signed yet, so SmartScreen ("Windows protected your PC" → More info → Run anyway) or antivirus software may stop it. You can check the download in either of these ways:
 
 ```powershell
-Get-FileHash shutdown-lens-0.4.0-x64.zip -Algorithm SHA256   # compare with SHA256SUMS.txt in the release
-gh attestation verify shutdown-lens-0.4.0-x64.zip --repo genkis3zu/shutdown-lens   # proves GitHub Actions built it from this repository
+Get-FileHash shutdown-lens-0.4.1-x64.zip -Algorithm SHA256   # compare with SHA256SUMS.txt in the release
+gh attestation verify shutdown-lens-0.4.1-x64.zip --repo genkis3zu/shutdown-lens   # proves GitHub Actions built it from this repository
 ```
 
 **Upgrading**: start the new exe. The running older version exits and the new one takes over (a tray notification says so). If the old exe was set to start with Windows, that setting moves to the new exe. To overwrite the exe in place, exit it from the tray first (a running exe cannot be overwritten). To see which version is running, hover over the tray icon, look at the first line of the tray menu, open **Status and settings**, or run `shutdown-lens doctor`.
