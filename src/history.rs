@@ -6,9 +6,10 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -216,15 +217,14 @@ pub fn entry_from_report(report: &Report) -> Option<HistoryEntry> {
     })
 }
 
-/// 履歴をすべて読む（古い順）。読めない行は飛ばす。
+/// 履歴をすべて読む（古い順）。読めない行（UTF-8 でない行も）は飛ばす。
 pub fn read_history(path: &Path) -> Vec<HistoryEntry> {
-    let Ok(f) = File::open(path) else {
+    let Ok(bytes) = fs::read(path) else {
         return Vec::new();
     };
-    BufReader::new(f)
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str(&line).ok())
+    bytes
+        .split(|&b| b == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
         .collect()
 }
 
@@ -236,9 +236,13 @@ pub fn append_history(path: &Path, entry: &HistoryEntry) -> io::Result<bool> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     let mut line = serde_json::to_string(entry)?;
     line.push('\n');
+    // 前の書き込みが電源断などで途切れていたら、改行してから足す（途切れた行にくっつけない）
+    if fs::read(path).is_ok_and(|b| b.last().is_some_and(|&c| c != b'\n')) {
+        line.insert(0, '\n');
+    }
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     f.write_all(line.as_bytes())?;
     f.sync_all()?;
     Ok(true)
@@ -267,6 +271,15 @@ impl Learned {
         let lower = path.to_lowercase();
         self.approved.contains(&lower) || self.rejected.contains(&lower)
     }
+}
+
+/// 学習リストを読み直し、`f` で変えて書く。別のスレッドの書き込みを消さないよう、1 つずつ行う。
+pub fn update_learned(path: &Path, f: impl FnOnce(&mut Learned)) -> io::Result<()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut learned: Learned = read_json(path).unwrap_or_default();
+    f(&mut learned);
+    write_json(path, &learned)
 }
 
 /// 学習リストに提案する exe（パス、回数）。回数の多い順。
@@ -443,6 +456,45 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// 電源断などで壊れた行があっても、その行だけを飛ばし、前後の行と次に足す行は読める
+    #[test]
+    fn broken_history_lines_do_not_hide_others() {
+        let dir = std::env::temp_dir().join(format!(
+            "shutdown-lens-history-broken-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("history.jsonl");
+        let entry = |key: i64| {
+            let mut e = entry_from_report(&stuck()).unwrap();
+            e.key = key;
+            e
+        };
+        let keys = || {
+            read_history(&path)
+                .iter()
+                .map(|e| e.key)
+                .collect::<Vec<_>>()
+        };
+
+        assert!(append_history(&path, &entry(1)).unwrap());
+        // UTF-8 として読めない行
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"\xff\xfe\n");
+        fs::write(&path, &bytes).unwrap();
+        assert!(append_history(&path, &entry(2)).unwrap());
+        assert_eq!(keys(), [1, 2]);
+        assert!(!append_history(&path, &entry(2)).unwrap());
+
+        // 改行の前で途切れた行
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"{\"key\":3,");
+        fs::write(&path, &bytes).unwrap();
+        assert!(append_history(&path, &entry(4)).unwrap());
+        assert_eq!(keys(), [1, 2, 4]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn json_files_round_trip() {
         let dir = std::env::temp_dir().join(format!("shutdown-lens-json-{}", std::process::id()));
@@ -464,6 +516,24 @@ mod tests {
         assert_eq!(leftovers, 0);
         assert_eq!(read_json::<GuardState>(&dir.join("none.json")), None);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_learned_keeps_what_others_wrote() {
+        let dir = std::env::temp_dir().join(format!("sl-learned-{}", std::process::id()));
+        let path = dir.join("learned.json");
+        update_learned(&path, |l| l.approved.push("a".into())).unwrap();
+        update_learned(&path, |l| l.notified.push("b".into())).unwrap();
+        let read: Option<Learned> = read_json(&path);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            read,
+            Some(Learned {
+                approved: vec!["a".into()],
+                rejected: Vec::new(),
+                notified: vec!["b".into()],
+            })
+        );
     }
 
     #[test]
