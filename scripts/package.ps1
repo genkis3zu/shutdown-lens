@@ -13,7 +13,7 @@
 
 .EXAMPLE
   ./scripts/package.ps1
-  ./scripts/package.ps1 -NoBuild -Tag v0.4.0
+  ./scripts/package.ps1 -NoBuild -Tag v<版>
 #>
 param(
     # ビルドせず、target\release\shutdown-lens.exe をそのまま使う
