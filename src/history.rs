@@ -9,6 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -272,6 +273,15 @@ impl Learned {
     }
 }
 
+/// 学習リストを読み直し、`f` で変えて書く。別のスレッドの書き込みを消さないよう、1 つずつ行う。
+pub fn update_learned(path: &Path, f: impl FnOnce(&mut Learned)) -> io::Result<()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut learned: Learned = read_json(path).unwrap_or_default();
+    f(&mut learned);
+    write_json(path, &learned)
+}
+
 /// 学習リストに提案する exe（パス、回数）。回数の多い順。
 /// 条件：2 回以上、インタープリターでない、承認・却下済みでない、`ignored(パス)` でない。
 pub fn proposals(
@@ -506,6 +516,24 @@ mod tests {
         assert_eq!(leftovers, 0);
         assert_eq!(read_json::<GuardState>(&dir.join("none.json")), None);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_learned_keeps_what_others_wrote() {
+        let dir = std::env::temp_dir().join(format!("sl-learned-{}", std::process::id()));
+        let path = dir.join("learned.json");
+        update_learned(&path, |l| l.approved.push("a".into())).unwrap();
+        update_learned(&path, |l| l.notified.push("b".into())).unwrap();
+        let read: Option<Learned> = read_json(&path);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            read,
+            Some(Learned {
+                approved: vec!["a".into()],
+                rejected: Vec::new(),
+                notified: vec!["b".into()],
+            })
+        );
     }
 
     #[test]

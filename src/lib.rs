@@ -17,6 +17,7 @@ pub mod i18n;
 pub mod icon;
 pub mod instance;
 pub mod logging;
+pub mod notices;
 pub mod paths;
 pub mod render;
 pub mod report;

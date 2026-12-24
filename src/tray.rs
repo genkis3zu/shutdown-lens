@@ -24,6 +24,7 @@ use crate::guard::{self, Decision, Inputs, Pass};
 use crate::history::{self, EndRecord, GuardState, Learned, Pause, QueryDecision, QueryRecord};
 use crate::i18n::Lang;
 use crate::instance::{self, Takeover};
+use crate::notices::{Notice, NoticeQueue, Subject};
 use crate::render::mask_text;
 use crate::report::ShutdownKind;
 use crate::reports::{self, DisplayEnv};
@@ -244,6 +245,10 @@ const MSG_CHECK_DONE: u32 = 1;
 const MSG_PROPOSALS_DONE: u32 = 2;
 /// 「状態と設定」で設定を読み直した知らせ（ツールチップを新しい設定に合わせる）
 const MSG_STATUS_DONE: u32 = 3;
+/// 起動時に知らせることの、次の 1 件を出す知らせ
+const MSG_NEXT_NOTICE: u32 = 4;
+/// 起動時に知らせることが複数あるときに空ける間（出せなかったときにやり直す間も同じ）
+const NOTICE_INTERVAL: Duration = Duration::from_secs(10);
 /// これより長く終わらない「今チェック」は見捨てて、やり直せるようにする
 const CHECK_STALE: Duration = Duration::from_secs(30);
 /// 閉じてから続行の確認に、これより後で答えたら、シャットダウンはやり直さない（閉じるだけ）
@@ -459,10 +464,8 @@ struct App {
     report_path: Option<PathBuf>,
     /// 前回のシャットダウンに問題があり、まだレポートを開いていないときの見出し
     attention: Option<String>,
-    /// 起動時に通知を出すか（同じシャットダウンでは 1 回だけ）
-    notify_on_start: bool,
-    /// 起動時に知らせること（設定の誤り、学習リストの新しい候補）
-    startup_notices: Vec<(String, String)>,
+    /// 起動時に知らせることのうち、まだ出していないもの
+    notices: Arc<Mutex<NoticeQueue>>,
     /// 学習リストに提案する exe（パス、回数）
     proposals: Arc<Mutex<Vec<(String, u32)>>>,
     proposals_running: bool,
@@ -509,8 +512,7 @@ impl App {
             blocked: None,
             report_path: None,
             attention: None,
-            notify_on_start: false,
-            startup_notices: Vec::new(),
+            notices: Arc::default(),
             proposals: Arc::default(),
             proposals_running: false,
             icons: None,
@@ -838,23 +840,81 @@ impl App {
                 target.post(MSG_PROPOSALS_DONE);
                 return;
             };
-            let mut learned: Learned = history::read_json(&path).unwrap_or_default();
             let list = lock(&proposals).clone();
             for (exe_path, count) in list {
                 let name = crate::report::file_name(&exe_path).to_string();
                 let question = lang.proposal_question(&name, &exe_path, count);
-                if window::ask_yes_no(&question, "ShutdownLens") {
-                    learned.approved.push(exe_path.clone());
+                let approved = window::ask_yes_no(&question, "ShutdownLens");
+                if approved {
                     lock(&inputs).learned.insert(exe_path.clone());
-                } else {
-                    learned.rejected.push(exe_path.clone());
                 }
                 lock(&proposals).retain(|(p, _)| *p != exe_path);
-                if let Err(e) = history::write_json(&path, &learned) {
+                let result = history::update_learned(&path, |l| {
+                    let list = if approved {
+                        &mut l.approved
+                    } else {
+                        &mut l.rejected
+                    };
+                    list.push(exe_path);
+                });
+                if let Err(e) = result {
                     warn!("学習リストを書けない: {e}");
                 }
             }
             target.post(MSG_PROPOSALS_DONE);
+        });
+    }
+
+    /// 起動時に知らせることを 1 件出し、出せたときだけ「知らせ済み」と記録する。
+    fn show_next_notice(&mut self, hwnd: HWND) {
+        // アイコンがなければ通知は出ない（出せるようになってから出す）
+        if !self.icon_shown {
+            return;
+        }
+        let shown = lock(&self.notices).show_next(
+            |subject| match subject {
+                // Guard の判定のときに、同じ誤りをもう知らせた
+                Subject::ConfigError(e) => lock(&self.config_notice).as_ref() == Some(e),
+                // もうすべて答えてもらった
+                Subject::Proposals(_) => lock(&self.proposals).is_empty(),
+                Subject::Report | Subject::Replaced => false,
+            },
+            |n| window::tray_balloon(hwnd, &n.title, &n.body, n.warning),
+        );
+        let Some(notice) = shown else {
+            return;
+        };
+        info!("起動時の通知を出した: {}", notice.title);
+        self.balloon = BalloonTarget::None;
+        match notice.subject {
+            Subject::Report => self.balloon = BalloonTarget::Report,
+            Subject::ConfigError(e) => *lock(&self.config_notice) = Some(e),
+            Subject::Replaced => {}
+            Subject::Proposals(paths) => spawn_quietly("proposals-notified", move || {
+                if let Some(p) = paths::learned_file()
+                    && let Err(e) = history::update_learned(&p, |l| l.notified.extend(paths))
+                {
+                    warn!("学習リストを書けない: {e}");
+                }
+            }),
+        }
+    }
+
+    /// 出していない知らせがなくなるまで、間を空けて `MSG_NEXT_NOTICE` を送る（別スレッド）。
+    /// メニューの表示中などで受け取られなかったときも、次の回でやり直される。
+    fn schedule_notices(&self, hwnd: HWND) {
+        let notices = Arc::clone(&self.notices);
+        let target = WindowRef::new(hwnd);
+        if lock(&notices).is_empty() {
+            return;
+        }
+        spawn_quietly("notices", move || {
+            loop {
+                std::thread::sleep(NOTICE_INTERVAL);
+                if lock(&notices).is_empty() || !target.post(MSG_NEXT_NOTICE) {
+                    return;
+                }
+            }
         });
     }
 
@@ -1120,14 +1180,8 @@ impl Handler for App {
             return;
         }
         self.add_icon(hwnd);
-        if self.notify_on_start
-            && let Some(headline) = &self.attention
-        {
-            window::tray_balloon(hwnd, headline, self.lang.texts().notify_open_hint, true);
-            self.balloon = BalloonTarget::Report;
-        } else if let Some((title, body)) = self.startup_notices.first() {
-            window::tray_balloon(hwnd, title, body, false);
-        }
+        self.show_next_notice(hwnd);
+        self.schedule_notices(hwnd);
         if !self.dev_instance {
             self.ask_autostart_once();
         }
@@ -1308,6 +1362,7 @@ impl Handler for App {
             MSG_CHECK_DONE => self.show_check_result(hwnd),
             MSG_PROPOSALS_DONE => self.proposals_running = false,
             MSG_STATUS_DONE => self.refresh_icon(hwnd),
+            MSG_NEXT_NOTICE => self.show_next_notice(hwnd),
             _ => {}
         }
     }
@@ -1416,8 +1471,13 @@ pub fn run(lang: Lang, version: &'static str) -> Result<()> {
         // 古い常駐の exe が自動起動に登録されていたら、この exe に移す（次のログオンで古い版に戻らないように）
         let moved =
             !names.dev && autostart_command().is_some_and(|ours| move_autostart(&old.exes, &ours));
-        app.startup_notices
-            .push(lang.replaced(old.version.as_deref(), version, moved));
+        let (title, body) = lang.replaced(old.version.as_deref(), version, moved);
+        lock(&app.notices).push(Notice {
+            subject: Subject::Replaced,
+            title,
+            body,
+            warning: false,
+        });
     }
 
     // ウィンドウを作る前に読む（このときはまだシャットダウンの問い合わせは来ない）
@@ -1429,14 +1489,14 @@ pub fn run(lang: Lang, version: &'static str) -> Result<()> {
             "設定ファイルを読めない（読めるまで止めない）: {}",
             masked.replace(['\r', '\n'], " ")
         );
-        app.startup_notices.push((
-            lang.config_error_title().into(),
-            lang.config_error_body(&masked),
-        ));
-        *lock(&app.config_notice) = Some(masked);
+        lock(&app.notices).push(Notice {
+            title: lang.config_error_title().into(),
+            body: lang.config_error_body(&masked),
+            subject: Subject::ConfigError(masked),
+            warning: true,
+        });
     }
-    let learned_path = paths::learned_file();
-    let mut learned: Learned = learned_path
+    let learned: Learned = paths::learned_file()
         .as_deref()
         .and_then(history::read_json)
         .unwrap_or_default();
@@ -1454,15 +1514,23 @@ pub fn run(lang: Lang, version: &'static str) -> Result<()> {
             inputs.delayed = analysis.delayed();
             let report = &analysis.report;
             reports::record_history(report);
+            if report.needs_attention() {
+                app.attention = Some(render::headline(report, &env.context()));
+            }
             match reports::save_html(report, &env, None) {
                 Ok((path, created)) => {
-                    app.notify_on_start = report.needs_attention() && created;
+                    // 同じシャットダウンでは 1 回だけ知らせる
+                    if let Some(headline) = app.attention.as_ref().filter(|_| created) {
+                        lock(&app.notices).push(Notice {
+                            subject: Subject::Report,
+                            title: headline.clone(),
+                            body: lang.texts().notify_open_hint.into(),
+                            warning: true,
+                        });
+                    }
                     app.report_path = Some(path);
                 }
                 Err(e) => warn!("レポートを保存できない: {e:#}"),
-            }
-            if report.needs_attention() {
-                app.attention = Some(render::headline(report, &env.context()));
             }
             // 学習リストの候補
             let ignore = loaded.config.ignore_patterns();
@@ -1483,16 +1551,12 @@ pub fn run(lang: Lang, version: &'static str) -> Result<()> {
                 .filter(|p| !learned.notified.contains(p))
                 .collect();
             if !new.is_empty() {
-                app.startup_notices.push((
-                    lang.proposals_title().into(),
-                    lang.proposals_body(proposals.len()),
-                ));
-                learned.notified.extend(new);
-                if let Some(p) = &learned_path
-                    && let Err(e) = history::write_json(p, &learned)
-                {
-                    warn!("学習リストを書けない: {e}");
-                }
+                lock(&app.notices).push(Notice {
+                    subject: Subject::Proposals(new),
+                    title: lang.proposals_title().into(),
+                    body: lang.proposals_body(proposals.len()),
+                    warning: false,
+                });
             }
             *lock(&app.proposals) = proposals;
         }

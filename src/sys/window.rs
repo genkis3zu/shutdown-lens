@@ -222,15 +222,16 @@ pub fn tray_update(hwnd: HWND, icon: HICON, tip: &str) {
     let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
 }
 
-/// バルーン通知を出す（Windows 10/11 ではトーストとして出る）。
-pub fn tray_balloon(hwnd: HWND, title: &str, body: &str, warning: bool) {
+/// バルーン通知を出す（Windows 10/11 ではトーストとして出る）。トレイアイコンがない等で
+/// Windows が受け付けなければ false。
+pub fn tray_balloon(hwnd: HWND, title: &str, body: &str, warning: bool) -> bool {
     let mut nid = base_nid(hwnd);
     nid.uFlags = NIF_INFO;
     copy_to_wide_buf(&mut nid.szInfoTitle, title);
     copy_to_wide_buf(&mut nid.szInfo, body);
     nid.dwInfoFlags = if warning { NIIF_WARNING } else { NIIF_INFO };
     // SAFETY: 同上
-    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool()
 }
 
 pub fn tray_remove(hwnd: HWND) {
