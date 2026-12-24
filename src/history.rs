@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -216,15 +216,14 @@ pub fn entry_from_report(report: &Report) -> Option<HistoryEntry> {
     })
 }
 
-/// 履歴をすべて読む（古い順）。読めない行は飛ばす。
+/// 履歴をすべて読む（古い順）。読めない行（UTF-8 でない行も）は飛ばす。
 pub fn read_history(path: &Path) -> Vec<HistoryEntry> {
-    let Ok(f) = File::open(path) else {
+    let Ok(bytes) = fs::read(path) else {
         return Vec::new();
     };
-    BufReader::new(f)
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str(&line).ok())
+    bytes
+        .split(|&b| b == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
         .collect()
 }
 
@@ -236,9 +235,13 @@ pub fn append_history(path: &Path, entry: &HistoryEntry) -> io::Result<bool> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     let mut line = serde_json::to_string(entry)?;
     line.push('\n');
+    // 前の書き込みが電源断などで途切れていたら、改行してから足す（途切れた行にくっつけない）
+    if fs::read(path).is_ok_and(|b| b.last().is_some_and(|&c| c != b'\n')) {
+        line.insert(0, '\n');
+    }
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     f.write_all(line.as_bytes())?;
     f.sync_all()?;
     Ok(true)
@@ -440,6 +443,45 @@ mod tests {
             .write_all(b"{broken\n")
             .unwrap();
         assert_eq!(read_history(&path).len(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 電源断などで壊れた行があっても、その行だけを飛ばし、前後の行と次に足す行は読める
+    #[test]
+    fn broken_history_lines_do_not_hide_others() {
+        let dir = std::env::temp_dir().join(format!(
+            "shutdown-lens-history-broken-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("history.jsonl");
+        let entry = |key: i64| {
+            let mut e = entry_from_report(&stuck()).unwrap();
+            e.key = key;
+            e
+        };
+        let keys = || {
+            read_history(&path)
+                .iter()
+                .map(|e| e.key)
+                .collect::<Vec<_>>()
+        };
+
+        assert!(append_history(&path, &entry(1)).unwrap());
+        // UTF-8 として読めない行
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"\xff\xfe\n");
+        fs::write(&path, &bytes).unwrap();
+        assert!(append_history(&path, &entry(2)).unwrap());
+        assert_eq!(keys(), [1, 2]);
+        assert!(!append_history(&path, &entry(2)).unwrap());
+
+        // 改行の前で途切れた行
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"{\"key\":3,");
+        fs::write(&path, &bytes).unwrap();
+        assert!(append_history(&path, &entry(4)).unwrap());
+        assert_eq!(keys(), [1, 2, 4]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
