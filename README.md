@@ -162,7 +162,9 @@ cargo deny check
 - 閉じてから続行は、対象を確かめてから閉じるまで、また閉じてからシャットダウンをやり直すまでの、ごく短い間に状況が変わることを完全には防げません（Windows の仕組みの限界です）
 - 判定の 1 秒の期限は、Windows の呼び出しそのものを途中で打ち切ることはできません。呼び出しから戻った時点で期限を過ぎていれば、止めずにシャットダウンを続けます
 - 3 つ以上の版をほぼ同時に起動すると、Windows の起動時に開始する登録が古い exe に残ることがあります。「状態と設定」の自動起動の行で分かり、メニューの「Windows の起動時に開始する」で登録し直せます
-- 署名していないため、SmartScreen やウイルス対策ソフトに止められることがあります。作者の PC（ノートン 360）では、ビルドしたばかりの exe を引数なしで起動すると、動き始めるまで 25 秒ほど待たされました（引数ありのコマンドは待たされない）
+- 署名していないため、SmartScreen やウイルス対策ソフトに止められることがあります。作者の PC（ノートン 360）で確かめた動きは次のとおりです。ほかの PC でも同じになるとは限りません
+  - Releases から落とした exe：0.4.1 は、初めての起動で動き始めるまで 1 分ほど待たされました。0.4.2 は、公開前の確認で `--version` だけの起動も止められました（4 回中 4 回）。ノートンに誤検知として報告した後にもう一度確かめると、待たされずに起動しました（報告の効果かは分かりません）
+  - 自分でビルドしたばかりの exe：引数なしで起動すると、動き始めるまで 25 秒ほど待たされました（引数ありのコマンドは待たされない）
 
 まだないもの（予定）：署名と winget への申請、仮想マシンでの結合テストの実施（v1.0。手順は [docs/VM-TEST.md](docs/VM-TEST.md)）。その前に v0.4 のまま仕上げを続けます（v0.4.x）。詳しくは [docs/SPEC.md](docs/SPEC.md) の 10 章。
 
@@ -315,7 +317,9 @@ These files are for your own use and contain real paths, including your user nam
 - "Close and continue" cannot fully rule out a change in the very short time between checking a process and closing it, or between closing and redoing the shutdown (a limit of how Windows works).
 - The one-second limit cannot interrupt a Windows call that is already running. If the limit has passed when the call returns, the shutdown continues without being held.
 - If three or more versions are started at almost the same time, the start-with-Windows entry can be left pointing at an old exe. **Status and settings** shows it, and **Start when Windows starts** in the menu sets it again.
-- The exe is not signed, so SmartScreen or antivirus software may stop it. On the author's PC (Norton 360), a freshly built exe started without arguments was held for about 25 seconds before it ran (commands with arguments were not).
+- The exe is not signed, so SmartScreen or antivirus software may stop it. This is what happened on the author's PC (Norton 360); other PCs may behave differently.
+  - An exe downloaded from Releases: 0.4.1 was held for about a minute the first time it was started. 0.4.2 was stopped in a check before its release, even with only `--version` (4 times out of 4). When it was checked again after being reported to Norton as a false positive, it started without being held (whether the report was the reason is not known).
+  - A freshly built exe: started without arguments, it was held for about 25 seconds before it ran (commands with arguments were not).
 
 Not there yet: code signing, the winget package and the virtual machine tests (planned for v1.0). Until then, development continues as v0.4.x.
 
